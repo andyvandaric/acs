@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Automated syntax & structure verification for install.ps1.
 .DESCRIPTION
@@ -81,31 +81,34 @@ Assert-Test "Dual-track manifest fetch logic is present" {
 
 Assert-Test "Authorized ticket stream binary download logic is present" {
     $content -match 'download/ticket' -and
-    $content -match 'Get-BytesWithProgress.*\$DOWNLOAD_STREAM_URL'
+    $content -match 'Invoke-StreamDownloadToFile.*\$DOWNLOAD_STREAM_URL'
 }
 
-# 3b. Streaming Chunk Progress & Speed Meter (Phase 02)
-Assert-Test "Get-BytesWithProgress implements HttpClient streaming and stopwatch speed meter for PS7" {
-    $content -match 'function Get-BytesWithProgress' -and
+# 3b. Zero-OOM Streaming Chunk Progress & Speed Meter
+Assert-Test "Invoke-StreamDownloadToFile implements HttpClient streaming and stopwatch speed meter for PS7" {
+    $content -match 'function Invoke-StreamDownloadToFile' -and
     $content -match '\[System\.Net\.Http\.HttpClient\]' -and
     $content -match '\[System\.Diagnostics\.Stopwatch\]' -and
     $content -match 'Write-Progress.*Downloading ACS Binary' -and
     $content -match '\$speedMb'
 }
 
-Assert-Test "Get-BytesWithProgress implements HttpWebRequest chunked streaming fallback for PS 5.1" {
+Assert-Test "Invoke-StreamDownloadToFile implements HttpWebRequest chunked streaming fallback for PS 5.1" {
     $content -match '\[System\.Net\.HttpWebRequest\]' -and
-    $content -match 'System\.IO\.MemoryStream'
+    $content -match '\[System\.IO\.File\]::Create'
 }
 
-Assert-Test "Streaming download enforces in-memory collection without disk write before SHA-256" {
-    $content -match 'function Get-BytesWithProgress' -and
-    $content -match 'return ,\$memStream\.ToArray\(\)'
+Assert-Test "Streaming download avoids in-memory buffering before SHA-256" {
+    $content -match 'function Invoke-StreamDownloadToFile' -and
+    $content -notmatch 'MemoryStream' -and
+    $content -notmatch '\.ToArray\(\)' -and
+    $content -notmatch 'WriteAllBytes'
 }
 
 # 4. Security & Integrity verification
-Assert-Test "SHA-256 integrity verification is enforced" {
-    ($content -match 'Get-FileHash.*SHA256' -or $content -match 'Test-Sha256Bytes') -and
+Assert-Test "SHA-256 integrity verification is enforced via streaming Test-Sha256File" {
+    $content -match 'function Test-Sha256File' -and
+    $content -match '\[System\.IO\.File\]::OpenRead' -and
     $content -match 'SHA-256 mismatch'
 }
 

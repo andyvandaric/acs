@@ -303,8 +303,8 @@ if ($manifest) {
 
 Info "Artifact: $FILE_NAME"
 
-# WHY: TOCTOU H5 — bytes tidak pernah menyentuh disk sebelum SHA256 in-memory
-# cocok; staging kanonis di LOCALAPPDATA (SSOT: repos/installer/install.ps1).
+# WHY: Zero-OOM 80 KB chunked streaming to unverified .part file before SHA-256
+# verification; staging kanonis di LOCALAPPDATA (SSOT: repos/installer/install.ps1).
 function Get-StagingDir {
     $base = $env:LOCALAPPDATA
     if (-not $base) { $base = $env:TEMP }
@@ -313,69 +313,83 @@ function Get-StagingDir {
     return $dir
 }
 
-function Get-BytesWithProgress {
-    param([string]$Url)
-    # 1. On PowerShell 7+, use HttpClient streaming with Stopwatch speed meter
+function Invoke-StreamDownloadToFile {
+    param([string]$Url, [string]$OutPath)
+    # 1. On PowerShell 7+, use HttpClient streaming directly to FileStream
     if ($PSVersionTable.PSVersion.Major -ge 7) {
         try {
             $client = [System.Net.Http.HttpClient]::new()
             $client.Timeout = [TimeSpan]::FromMinutes(10)
             try {
                 $resp = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-                [void]$resp.EnsureSuccessStatusCode()
-                $total = $resp.Content.Headers.ContentLength
-                $totalMb = if ($total -and $total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
-                $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-                $memStream = New-Object System.IO.MemoryStream
-                $sw = [System.Diagnostics.Stopwatch]::StartNew()
                 try {
-                    $buf = New-Object byte[] 81920
-                    $read = 0
-                    $lastMb = -1
-                    $lastLogMb = 0
-                    while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
-                        $memStream.Write($buf, 0, $n)
-                        $read += $n
-                        $mb = [math]::Floor($read / 1MB)
-                        if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
-                            $lastMb = $mb
-                            $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
-                            $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
-                            Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
-                        }
-                        if ($mb -ge ($lastLogMb + 10)) {
-                            $lastLogMb = $mb
-                            if ($totalMb -gt 0) {
-                                Info "  Progress: $mb MB / $totalMb MB"
-                            } else {
-                                Info "  Progress: $mb MB"
+                    [void]$resp.EnsureSuccessStatusCode()
+                    $total = $resp.Content.Headers.ContentLength
+                    $totalMb = if ($total -and $total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
+                    $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                    $fs = [System.IO.File]::Create($OutPath)
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    try {
+                        $buf = New-Object byte[] 81920
+                        $read = 0
+                        $lastMb = -1
+                        $lastLogMb = 0
+                        while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                            $fs.Write($buf, 0, $n)
+                            $read += $n
+                            $mb = [math]::Floor($read / 1MB)
+                            if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
+                                $lastMb = $mb
+                                $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
+                                $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
+                                Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
+                            }
+                            if ($mb -ge ($lastLogMb + 10)) {
+                                $lastLogMb = $mb
+                                if ($totalMb -gt 0) {
+                                    Info "  Progress: $mb MB / $totalMb MB"
+                                } else {
+                                    Info "  Progress: $mb MB"
+                                }
                             }
                         }
+                        Write-Progress -Activity "Downloading ACS Binary" -Completed
+                        return
+                    } finally {
+                        $fs.Dispose()
+                        $stream.Dispose()
                     }
-                    Write-Progress -Activity "Downloading ACS Binary" -Completed
-                    return ,$memStream.ToArray()
-                } finally { $memStream.Dispose(); $stream.Dispose() }
-            } finally { $client.Dispose() }
+                } finally {
+                    $resp.Dispose()
+                }
+            } finally {
+                $client.Dispose()
+            }
         } catch {
+            Remove-Item $OutPath -Force -ErrorAction SilentlyContinue
             Warn "Stream interrupted ($($_.Exception.Message)); retrying via fallback client..."
         }
     }
 
-    # 2. PowerShell 5.1 fallback: HttpWebRequest chunked streaming into MemoryStream
+    # 2. PowerShell 5.1 fallback: HttpWebRequest chunked streaming directly to FileStream
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.Timeout = 600000
-    $resp = $req.GetResponse()
-    $total = $resp.ContentLength
-    $totalMb = if ($total -and $total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
-    $stream = $resp.GetResponseStream()
-    $memStream = New-Object System.IO.MemoryStream
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $resp = $null
+    $stream = $null
+    $fs = $null
     try {
+        $resp = $req.GetResponse()
+        $total = $resp.ContentLength
+        $totalMb = if ($total -and $total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
+        $stream = $resp.GetResponseStream()
+        $fs = [System.IO.File]::Create($OutPath)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $buf = New-Object byte[] 81920
         $read = 0
         $lastMb = -1
+        $lastLogMb = 0
         while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
-            $memStream.Write($buf, 0, $n)
+            $fs.Write($buf, 0, $n)
             $read += $n
             $mb = [math]::Floor($read / 1MB)
             if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
@@ -384,24 +398,39 @@ function Get-BytesWithProgress {
                 $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
                 Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
             }
+            if ($mb -ge ($lastLogMb + 10)) {
+                $lastLogMb = $mb
+                if ($totalMb -gt 0) {
+                    Info "  Progress: $mb MB / $totalMb MB"
+                } else {
+                    Info "  Progress: $mb MB"
+                }
+            }
         }
         Write-Progress -Activity "Downloading ACS Binary" -Completed
-        return ,$memStream.ToArray()
+    } catch {
+        if ($fs) { $fs.Dispose(); $fs = $null }
+        Remove-Item $OutPath -Force -ErrorAction SilentlyContinue
+        throw
     } finally {
-        $memStream.Dispose()
-        $stream.Dispose()
-        $resp.Close()
+        if ($fs) { $fs.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($resp) { $resp.Close() }
     }
 }
 
-function Test-Sha256Bytes {
-    param([byte[]]$Bytes, [string]$Expected)
+function Test-Sha256File {
+    param([string]$Path, [string]$Expected)
     $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($Path)
     try {
-        $hash = $sha.ComputeHash($Bytes)
+        $hash = $sha.ComputeHash($fs)
         $actual = ([BitConverter]::ToString($hash) -replace '-','').ToLower()
         return $actual -eq $Expected.ToLower()
-    } finally { $sha.Dispose() }
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
 }
 
 # --- Download binary (Authorized Ticket Stream) -----------------------------
@@ -409,6 +438,7 @@ function Test-Sha256Bytes {
 # only to clients holding a valid single-use ticket bound to their terminal IP.
 Write-Host ""
 $TMP_DIR = Get-StagingDir
+$TMP_PART = Join-Path $TMP_DIR "$FILE_NAME.part"
 $TMP_FILE = Join-Path $TMP_DIR $FILE_NAME
 
 $API_BASE = if ($env:ACS_API_URL) { $env:ACS_API_URL.TrimEnd('/') } else { "https://api.uikode.com" }
@@ -451,41 +481,33 @@ Ok "Download ticket verified (expires in $($ticketResp.data.expires_in_seconds)s
 
 Write-Host ""
 Info "Downloading $FILE_NAME via authorized secure stream..."
-$downloadSuccess = $false
-$verifiedBytes = $null
 
 try {
-    $candidate = Get-BytesWithProgress -Url $DOWNLOAD_STREAM_URL
-    if ($candidate -and $candidate.Length -ge 1000000) {
-        if ($EXPECTED_SHA) {
-            if (Test-Sha256Bytes -Bytes $candidate -Expected $EXPECTED_SHA) {
-                $verifiedBytes = $candidate
-                $downloadSuccess = $true
-            } else {
-                Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
-                Err "SHA-256 mismatch! File rusak atau tidak valid. Expected: $EXPECTED_SHA. Aborted before disk write."
-            }
-        } else {
-            $verifiedBytes = $candidate
-            $downloadSuccess = $true
-        }
-    } else {
-        Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
-        Err "Unduhan biner gagal: ukuran file terlalu kecil atau kosong."
-    }
+    Invoke-StreamDownloadToFile -Url $DOWNLOAD_STREAM_URL -OutPath $TMP_PART
 } catch {
     Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
     Err "Unduhan stream biner gagal: $($_.Exception.Message)"
 }
 
-if (-not $downloadSuccess -or -not $verifiedBytes) {
+$partSize = if (Test-Path $TMP_PART) { (Get-Item $TMP_PART).Length } else { 0 }
+if ($partSize -lt 1000000) {
     Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
-    Err "Download failed: verified bytes unavailable."
+    Err "Unduhan biner gagal: ukuran file terlalu kecil atau kosong ($partSize bytes)."
 }
 
-[System.IO.File]::WriteAllBytes($TMP_FILE, $verifiedBytes)
-$verifiedBytes = $null
-$candidate = $null
+# Verify SHA-256 before atomic promotion to $TMP_FILE ----------------------
+if ($EXPECTED_SHA) {
+    Info "Verifying SHA-256 integrity..."
+    if (-not (Test-Sha256File -Path $TMP_PART -Expected $EXPECTED_SHA)) {
+        Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+        Err "SHA-256 mismatch! File rusak atau tidak valid. Expected: $EXPECTED_SHA. Aborted before install."
+    }
+    Ok "SHA-256 verified"
+} else {
+    Warn "Manifest SHA unavailable; size-guard only."
+}
+
+Move-Item -LiteralPath $TMP_PART -Destination $TMP_FILE -Force
 
 $dlSize = (Get-Item $TMP_FILE).Length
 if ($dlSize -lt 1000000) {
@@ -494,15 +516,6 @@ if ($dlSize -lt 1000000) {
 }
 $dlMB = [math]::Round($dlSize / 1MB, 1)
 Ok "Download complete ($dlMB MB)"
-
-# --- Verify SHA-256 ----------------------------------------------------------
-# Pre-write in-memory via Test-Sha256Bytes di atas; blok ini re-assert saja.
-if ($EXPECTED_SHA) {
-    Info "Verifying SHA-256 integrity..."
-    Ok "SHA-256 verified (pre-write in-memory)"
-} else {
-    Warn "Manifest SHA unavailable; size-guard only."
-}
 
 # --- Install -----------------------------------------------------------------
 Write-Host ""
