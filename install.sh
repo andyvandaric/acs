@@ -28,6 +28,38 @@ ok() { echo "✅ $*"; }
 warn() { echo "⚠️  $*" >&2; }
 err() { echo "❌ $*" >&2; exit 1; }
 
+ensure_system_path() {
+  local base_path="${PATH:-/usr/local/bin:/usr/bin:/bin}"
+  local prefix=""
+  if [[ -n "${INSTALL_DIR:-}" ]]; then
+    prefix="${INSTALL_DIR}"
+  fi
+  if [[ -n "${ENV_BIN:-}" ]]; then
+    prefix="${prefix:+${prefix}:}${ENV_BIN}"
+  fi
+  if [[ -n "$prefix" ]]; then
+    export PATH="${prefix}:${base_path}"
+  else
+    export PATH="${base_path}"
+  fi
+  case ":$PATH:" in *":/usr/bin:"*) ;; *) export PATH="${PATH}:/usr/local/bin:/usr/bin:/bin" ;; esac
+  case ":$PATH:" in *":/bin:"*) ;; *) export PATH="${PATH}:/bin" ;; esac
+  command -v rm >/dev/null 2>&1 && command -v sh >/dev/null 2>&1
+}
+
+cleanup_tmp() {
+  if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
+    ensure_system_path >/dev/null 2>&1 || export PATH="${PATH:-}:/usr/local/bin:/usr/bin:/bin"
+    if command -v rm >/dev/null 2>&1; then
+      rm -rf "$TMP_DIR"
+    elif [[ -x /bin/rm ]]; then
+      /bin/rm -rf "$TMP_DIR"
+    elif [[ -x /usr/bin/rm ]]; then
+      /usr/bin/rm -rf "$TMP_DIR"
+    fi
+  fi
+}
+
 VERSION_ARG=""
 CODE_ARG=""
 LICENSE_KEY="${ACS_LICENSE_KEY:-}"
@@ -281,7 +313,7 @@ info "Artifact: ${FILE_NAME}"
 echo ""
 TMP_DIR="$(mktemp -d)"
 TMP_FILE="${TMP_DIR}/${FILE_NAME}"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap cleanup_tmp EXIT
 
 API_BASE="${ACS_API_URL:-https://api.uikode.com}"
 API_BASE="${API_BASE%/}"
@@ -438,7 +470,7 @@ if [[ ":$PATH:" != *":${INSTALL_DIR}:"* ]] || [[ ":$PATH:" != *":${ENV_BIN}:"* ]
     ok "Added to $RC_FILE"
   done
 
-  export PATH="${INSTALL_DIR}:${ENV_BIN}:\$PATH"
+  ensure_system_path
 fi
 
 # ─── Check Prerequisites & Configure Stack ──────────────────────────────────
