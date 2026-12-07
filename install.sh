@@ -63,7 +63,164 @@ cleanup_tmp() {
 VERSION_ARG=""
 CODE_ARG=""
 LICENSE_KEY="${ACS_LICENSE_KEY:-}"
+PACK_ARG=""
+MODULES_ARG=""
 LIST_VERSIONS=false
+
+normalize_csv_modules() {
+  echo "$1" | sed -E 's/[[:space:]]*,[[:space:]]*/,/g; s/^[[:space:]]+//; s/[[:space:]]+$//'
+}
+
+validate_safe_pack_name() {
+  local val="${1:-}"
+  [[ -z "$val" ]] && return 0
+  [[ "$val" =~ ^[a-zA-Z0-9_-]+$ ]]
+}
+
+validate_safe_modules_csv() {
+  local val="${1:-}"
+  [[ -z "$val" ]] && return 0
+  [[ "$val" =~ ^[a-zA-Z0-9_,-]+$ ]]
+}
+
+parse_ticket_json() {
+  local raw_json="${1:-}"
+  TICKET_DOWNLOAD_URL=""
+  TICKET_PACK=""
+  TICKET_MODULES=""
+  TICKET_ERR=""
+
+  if [[ -z "$raw_json" ]]; then
+    TICKET_ERR="Respon server kosong"
+    return 1
+  fi
+
+  local py_bin="${PY_CMD:-}"
+  if [[ -z "$py_bin" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      py_bin="python3"
+    elif command -v python >/dev/null 2>&1; then
+      py_bin="python"
+    fi
+  fi
+
+  local parsed=""
+  if command -v jq >/dev/null 2>&1; then
+    parsed="$(printf '%s' "$raw_json" | jq -r '
+      if (.success == true) and ((.data.download_url // "") | length > 0) then
+        "OK\n" + (.data.download_url // "") + "\n" + (.data.pack // "") + "\n" + (
+          if (.data.modules | type) == "array" then (.data.modules | map(tostring) | join(","))
+          elif (.data.modules | type) == "string" then .data.modules
+          else ""
+          end
+        )
+      else
+        "ERR\n" + (.error // "Respon server tidak valid")
+      end
+    ' 2>/dev/null || true)"
+  elif [[ -n "$py_bin" ]]; then
+    parsed="$("$py_bin" -c '
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    if data.get("success") and isinstance(data.get("data"), dict) and data["data"].get("download_url"):
+        d = data["data"]
+        mods = d.get("modules")
+        if isinstance(mods, list):
+            mods_s = ",".join(str(x).strip() for x in mods if x is not None and str(x).strip())
+        elif isinstance(mods, str):
+            mods_s = mods.strip()
+        else:
+            mods_s = ""
+        pack_s = str(d.get("pack") or "").strip()
+        print("OK")
+        print(str(d.get("download_url", "")).strip())
+        print(pack_s)
+        print(mods_s)
+    else:
+        print("ERR")
+        print(str(data.get("error", "Respon server tidak valid")))
+except Exception as e:
+    print("ERR")
+    print(str(e))
+' <<< "$raw_json" 2>/dev/null || true)"
+  else
+    local flat_json
+    flat_json="$(printf '%s' "$raw_json" | tr '\r\n\t' '   ')"
+    parsed="$(awk -v s="$flat_json" '
+      function extract_str(src, key,    re, val) {
+        re = "\"" key "\"[ ]*:[ ]*\"[^\"]*\""
+        if (match(src, re)) {
+          val = substr(src, RSTART, RLENGTH)
+          sub("^\"" key "\"[ ]*:[ ]*\"", "", val)
+          sub("\"$", "", val)
+          return val
+        }
+        return ""
+      }
+      function extract_arr(src, key,    re, val) {
+        re = "\"" key "\"[ ]*:[ ]*\\[[^\\]]*\\]"
+        if (match(src, re)) {
+          val = substr(src, RSTART, RLENGTH)
+          sub("^\"" key "\"[ ]*:[ ]*\\[", "", val)
+          sub("\\]$", "", val)
+          gsub(/[" ]/, "", val)
+          return val
+        }
+        return ""
+      }
+      BEGIN {
+        if (match(s, /"success"[ ]*:[ ]*true/)) {
+          url = extract_str(s, "download_url")
+          if (url == "") {
+            print "ERR"
+            print "Respon server tidak valid"
+            exit 0
+          }
+          pk = extract_str(s, "pack")
+          mods = extract_arr(s, "modules")
+          if (mods == "") {
+            mods = extract_str(s, "modules")
+          }
+          print "OK"
+          print url
+          print pk
+          print mods
+        } else {
+          err = extract_str(s, "error")
+          if (err == "") err = "Respon server tidak valid"
+          print "ERR"
+          print err
+        }
+      }
+    ')"
+  fi
+
+  local status=""
+  status="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  if [[ "$status" != "OK" ]]; then
+    TICKET_ERR="$(printf '%s\n' "$parsed" | sed -n '2p')"
+    [[ -n "$TICKET_ERR" ]] || TICKET_ERR="Respon server tidak valid"
+    return 1
+  fi
+
+  TICKET_DOWNLOAD_URL="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  TICKET_PACK="$(printf '%s\n' "$parsed" | sed -n '3p')"
+  TICKET_MODULES="$(normalize_csv_modules "$(printf '%s\n' "$parsed" | sed -n '4p')")"
+
+  if [[ -n "$TICKET_PACK" ]] && ! validate_safe_pack_name "$TICKET_PACK"; then
+    TICKET_ERR="Nilai pack tidak aman dalam respon tiket"
+    TICKET_PACK=""
+    TICKET_MODULES=""
+    return 1
+  fi
+  if [[ -n "$TICKET_MODULES" ]] && ! validate_safe_modules_csv "$TICKET_MODULES"; then
+    TICKET_ERR="Nilai modules tidak aman dalam respon tiket"
+    TICKET_MODULES=""
+    return 1
+  fi
+  return 0
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -78,6 +235,24 @@ while [[ $# -gt 0 ]]; do
     -k|--license-key|--key)
       LICENSE_KEY="${2:-}"
       shift 2
+      ;;
+    --pack)
+      [[ $# -ge 2 && -n "${2:-}" ]] || err "--pack requires a value"
+      PACK_ARG="$2"
+      shift 2
+      ;;
+    --pack=*)
+      PACK_ARG="${1#--pack=}"
+      shift
+      ;;
+    --modules)
+      [[ $# -ge 2 && -n "${2:-}" ]] || err "--modules requires a value"
+      MODULES_ARG="$2"
+      shift 2
+      ;;
+    --modules=*)
+      MODULES_ARG="${1#--modules=}"
+      shift
       ;;
     -l|--list|--list-versions)
       LIST_VERSIONS=true
@@ -94,6 +269,8 @@ while [[ $# -gt 0 ]]; do
       echo "  -c, --code <code-8-chars>   8-character ACS download code from https://uikode.com/member"
       echo "  -v, --version <version>     Install or rollback to specific version (e.g. v1.4.0 or 1.4.0)"
       echo "  -k, --license-key <key>     ACS license key (or set ACS_LICENSE_KEY)"
+      echo "  --pack <pack>               Install pack preset: full, medium, lite, custom (or ACS_PACK)"
+      echo "  --modules <csv>             Comma-separated module IDs (or ACS_MODULES)"
       echo "  -l, --list, --list-versions List all available releases on CDN"
       echo "  -h, --help                  Show this help message"
       echo ""
@@ -101,6 +278,8 @@ while [[ $# -gt 0 ]]; do
       echo "  ACS_DOWNLOAD_CODE=<code8>   8-character single-use code from Member Area"
       echo "  ACS_VERSION=<version>       Target version (for piped curl execution)"
       echo "  ACS_LICENSE_KEY=<key>       ACS license key (for piped curl execution)"
+      echo "  ACS_PACK=<pack>             Install pack preset (full, medium, lite, custom)"
+      echo "  ACS_MODULES=<csv>           Comma-separated module IDs"
       echo "  ACS_LIST=1                  List versions (for piped curl execution)"
       exit 0
       ;;
@@ -111,6 +290,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 DOWNLOAD_CODE="${CODE_ARG:-${ACS_DOWNLOAD_CODE:-}}"
+EXPLICIT_PACK="${PACK_ARG:-${ACS_PACK:-}}"
+EXPLICIT_MODULES="${MODULES_ARG:-${ACS_MODULES:-}}"
+if [[ -n "$EXPLICIT_MODULES" ]]; then
+  EXPLICIT_MODULES="$(normalize_csv_modules "$EXPLICIT_MODULES")"
+fi
+
+if [[ -n "$EXPLICIT_PACK" ]] && ! validate_safe_pack_name "$EXPLICIT_PACK"; then
+  err "Invalid characters in --pack / ACS_PACK (allowed: [a-zA-Z0-9_-]+)"
+fi
+if [[ -n "$EXPLICIT_MODULES" ]] && ! validate_safe_modules_csv "$EXPLICIT_MODULES"; then
+  err "Invalid characters in --modules / ACS_MODULES (allowed: [a-zA-Z0-9_,-]+)"
+fi
 
 if [[ -n "${ACS_VERSION:-}" && -z "$VERSION_ARG" ]]; then
   VERSION_ARG="$ACS_VERSION"
@@ -322,31 +513,45 @@ info "Requesting authorized download ticket from ${API_BASE}..."
 if [[ -n "$DOWNLOAD_CODE" ]]; then
   REQ_PAYLOAD="{\"code\":\"${DOWNLOAD_CODE}\",\"platform\":\"${PLATFORM}\",\"product\":\"acs-core\"}"
 else
-  REQ_PAYLOAD="{\"license_key\":\"${LICENSE_KEY}\",\"platform\":\"${PLATFORM}\",\"product\":\"acs-core\"}"
+  REQ_PAYLOAD="{\"license_key\":\"${LICENSE_KEY}\",\"platform\":\"${PLATFORM}\",\"product\":\"acs-core\""
+  if [[ -n "$EXPLICIT_PACK" ]]; then
+    REQ_PAYLOAD="${REQ_PAYLOAD},\"pack\":\"${EXPLICIT_PACK}\""
+  fi
+  if [[ -n "$EXPLICIT_MODULES" ]]; then
+    REQ_MODS_JSON="$(printf '%s' "$EXPLICIT_MODULES" | awk -F',' '{
+      out = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i != "") {
+          out = (out == "" ? "" : out ",") "\"" $i "\""
+        }
+      }
+      print out
+    }')"
+    if [[ -n "$REQ_MODS_JSON" ]]; then
+      REQ_PAYLOAD="${REQ_PAYLOAD},\"modules\":[${REQ_MODS_JSON}]"
+    fi
+  fi
+  REQ_PAYLOAD="${REQ_PAYLOAD}}"
 fi
 
-TICKET_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+TICKET_JSON="$(curl -fsSL --connect-timeout 15 --max-time 45 \
   -X POST "${API_BASE}/api/v1/download/ticket" \
   -H "Content-Type: application/json" \
   -d "$REQ_PAYLOAD" 2>/dev/null || true)"
 
-DOWNLOAD_PATH="$("$PY_CMD" -c "
-import sys, json
-try:
-    data = json.loads(sys.stdin.read())
-    if data.get('success') and 'data' in data:
-        print(data['data'].get('download_url', ''))
-    else:
-        err_msg = data.get('error', 'Respon server tidak valid')
-        print('ERR:' + str(err_msg))
-except Exception as e:
-    print('ERR:' + str(e))
-" <<< "$TICKET_JSON" 2>/dev/null || true)"
-
-if [[ "$DOWNLOAD_PATH" == ERR:* || -z "$DOWNLOAD_PATH" ]]; then
-  ERR_MSG="${DOWNLOAD_PATH#ERR:}"
-  err "Gagal mendapatkan izin unduh dari server tiket: ${ERR_MSG:-Kode tidak valid atau server tidak merespons}.
+if ! parse_ticket_json "$TICKET_JSON"; then
+  err "Gagal mendapatkan izin unduh dari server tiket: ${TICKET_ERR:-Kode tidak valid atau server tidak merespons}.
 Pastikan Download Code Anda valid (didapatkan di https://uikode.com/member) dan lisensi berstatus aktif."
+fi
+
+DOWNLOAD_PATH="$TICKET_DOWNLOAD_URL"
+RESOLVED_PACK="${EXPLICIT_PACK:-${TICKET_PACK:-full}}"
+if [[ -n "$EXPLICIT_MODULES" ]]; then
+  RESOLVED_MODULES="$EXPLICIT_MODULES"
+elif [[ -z "$EXPLICIT_PACK" || "$EXPLICIT_PACK" == "${TICKET_PACK:-}" ]]; then
+  RESOLVED_MODULES="${TICKET_MODULES:-}"
+else
+  RESOLVED_MODULES=""
 fi
 
 if [[ "$DOWNLOAD_PATH" == http* ]]; then
@@ -409,6 +614,93 @@ chmod +x "${INSTALL_DIR}/acs"
 # Clean up legacy acs-cli binary
 rm -f "${INSTALL_DIR}/acs-cli" 2>/dev/null || true
 ok "Installed: ${INSTALL_DIR}/acs"
+
+# ─── Desktop integration (Linux) ─────────────────────────────────────────────
+# Places the menu entry + hicolor icons from the release artifacts.
+# Non-fatal by design: any failure degrades to the named warning at the
+# call site and NEVER fails the binary install. Idempotent: downloads
+# complete before anything is placed, and placement overwrites in place.
+desktop_manifest_sha() {
+  local key="$1"
+  [[ -n "${MANIFEST:-}" && -n "${PY_CMD:-}" ]] || { echo ""; return 0; }
+  echo "$MANIFEST" | "$PY_CMD" -c "
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    print(d.get('artifacts', {}).get(sys.argv[1], {}).get('sha256', ''))
+except Exception:
+    print('')
+" "$key" 2>/dev/null || echo ""
+}
+
+desktop_file_sha() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  else
+    echo ""
+  fi
+}
+
+install_desktop_integration() {
+  local os_name data_home icon_root app_dir base tmp_dir size file dest expected actual
+  os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  [[ "$os_name" == "linux" ]] || return 0
+  data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  icon_root="${data_home}/icons/hicolor"
+  app_dir="${data_home}/applications"
+  tmp_dir="$(mktemp -d)" || return 1
+  # Artifact source: the release base, dual-track like the manifest fetch.
+  base="$PRIMARY_CDN_BASE"
+  if ! curl -fsSL --connect-timeout 10 --max-time 30 "${base}/acs.desktop" -o "${tmp_dir}/acs.desktop"; then
+    base="$FALLBACK_CDN_BASE"
+    if ! curl -fsSL --connect-timeout 10 --max-time 30 "${base}/acs.desktop" -o "${tmp_dir}/acs.desktop"; then
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+  fi
+  expected="$(desktop_manifest_sha "desktop-entry")"
+  if [[ -n "$expected" ]]; then
+    actual="$(desktop_file_sha "${tmp_dir}/acs.desktop")"
+    if [[ "$actual" != "$expected" ]]; then
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+  fi
+  for size in 16 24 32 48 64 128 256 512; do
+    file="acs-${size}.png"
+    if ! curl -fsSL --connect-timeout 10 --max-time 30 "${base}/${file}" -o "${tmp_dir}/${file}"; then
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+    expected="$(desktop_manifest_sha "icon-${size}")"
+    if [[ -n "$expected" ]]; then
+      actual="$(desktop_file_sha "${tmp_dir}/${file}")"
+      if [[ "$actual" != "$expected" ]]; then
+        rm -rf "$tmp_dir"
+        return 1
+      fi
+    fi
+  done
+  mkdir -p "$app_dir" || { rm -rf "$tmp_dir"; return 1; }
+  cp "${tmp_dir}/acs.desktop" "${app_dir}/acs.desktop" || { rm -rf "$tmp_dir"; return 1; }
+  for size in 16 24 32 48 64 128 256 512; do
+    dest="${icon_root}/${size}x${size}/apps"
+    mkdir -p "$dest" || { rm -rf "$tmp_dir"; return 1; }
+    cp "${tmp_dir}/acs-${size}.png" "${dest}/acs.png" || { rm -rf "$tmp_dir"; return 1; }
+  done
+  rm -rf "$tmp_dir"
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$icon_root" >/dev/null 2>&1 || true
+  fi
+  ok "Desktop integration installed (menu entry + hicolor icons)"
+  return 0
+}
+
+if ! install_desktop_integration; then
+  warn "Desktop integration skipped: could not fetch or place the menu entry/icons - the ACS service itself is installed and unaffected"
+fi
 
 # ─── Persona commands bootstrap ──────────────────────────────────────────
 # Idempotent: `acs persona deploy` writes ~/.claude/commands/*.md.
@@ -550,10 +842,22 @@ done
 
 # ─── Configure Stack with License Verification ─────────────────────────────
 echo ""
-info "Configuring ACS agentic stack..."
+if [[ -n "${RESOLVED_MODULES:-}" ]]; then
+  info "Configuring ACS agentic stack (pack: ${RESOLVED_PACK:-full}, modules: ${RESOLVED_MODULES})..."
+elif [[ -n "${RESOLVED_PACK:-}" ]]; then
+  info "Configuring ACS agentic stack (pack: ${RESOLVED_PACK})..."
+else
+  info "Configuring ACS agentic stack..."
+fi
 SETUP_ARGS=()
 if [[ -n "${LICENSE_KEY:-}" ]]; then
   SETUP_ARGS+=("--license-key" "$LICENSE_KEY")
+fi
+if [[ -n "${RESOLVED_PACK:-}" ]]; then
+  SETUP_ARGS+=("--pack" "$RESOLVED_PACK")
+fi
+if [[ -n "${RESOLVED_MODULES:-}" ]]; then
+  SETUP_ARGS+=("--modules" "$RESOLVED_MODULES")
 fi
 
 if "${INSTALL_DIR}/acs" setup "${SETUP_ARGS[@]}"; then

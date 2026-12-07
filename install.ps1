@@ -9,11 +9,106 @@ param(
     [string]$DownloadCode = $env:ACS_DOWNLOAD_CODE,
     [Alias("k", "key")]
     [string]$LicenseKey = $env:ACS_LICENSE_KEY,
+    [string]$Pack = $env:ACS_PACK,
+    [string]$Modules = $env:ACS_MODULES,
     [Alias("l", "list")]
     [switch]$ListVersions,
     [Alias("h")]
     [switch]$Help
 )
+
+if ($args -and $args.Count -gt 0) {
+    for ($i = 0; $i -lt $args.Count; $i++) {
+        $arg = [string]$args[$i]
+        if ($arg -eq "--pack") {
+            if ($i + 1 -ge $args.Count -or [string]::IsNullOrWhiteSpace([string]$args[$i + 1])) {
+                throw "--pack requires a value"
+            }
+            $i++
+            $Pack = [string]$args[$i]
+        } elseif ($arg -like "--pack=*") {
+            $Pack = $arg.Substring(7)
+        } elseif ($arg -eq "--modules") {
+            if ($i + 1 -ge $args.Count -or [string]::IsNullOrWhiteSpace([string]$args[$i + 1])) {
+                throw "--modules requires a value"
+            }
+            $i++
+            $Modules = [string]$args[$i]
+        } elseif ($arg -like "--modules=*") {
+            $Modules = $arg.Substring(10)
+        }
+    }
+}
+
+function ConvertTo-NormalizedModulesCsv {
+    param([object]$Value)
+    if ($null -eq $Value) { return "" }
+    if ($Value -is [string]) {
+        $items = $Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+        return ($items -join ',')
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $items = @()
+        foreach ($entry in $Value) {
+            if ($null -ne $entry) {
+                $s = ([string]$entry).Trim()
+                if ($s -ne "") { $items += $s }
+            }
+        }
+        return ($items -join ',')
+    }
+    return ([string]$Value).Trim()
+}
+
+function Assert-SafePackValue {
+    param(
+        [string]$Value,
+        [string]$FieldName,
+        [switch]$AllowComma
+    )
+    if ([string]::IsNullOrWhiteSpace($Value)) { return "" }
+    $trimmed = $Value.Trim()
+    $pattern = if ($AllowComma) { '^[a-zA-Z0-9_,-]+$' } else { '^[a-zA-Z0-9_-]+$' }
+    if ($trimmed -notmatch $pattern) {
+        throw "Invalid characters in $FieldName (allowed: $pattern)"
+    }
+    return $trimmed
+}
+
+function Resolve-TicketPackConfig {
+    param(
+        [object]$TicketData,
+        [string]$ExplicitPack,
+        [string]$ExplicitModules
+    )
+    $safeExplicitPack = Assert-SafePackValue -Value $ExplicitPack -FieldName "pack"
+    $normExplicitMods = ConvertTo-NormalizedModulesCsv -Value $ExplicitModules
+    $safeExplicitMods = Assert-SafePackValue -Value $normExplicitMods -FieldName "modules" -AllowComma
+
+    $rawTicketPack = if ($TicketData -and $TicketData.PSObject.Properties['pack']) { [string]$TicketData.pack } else { "" }
+    $safeTicketPack = Assert-SafePackValue -Value $rawTicketPack -FieldName "ticket pack"
+
+    $rawTicketMods = if ($TicketData -and $TicketData.PSObject.Properties['modules']) { $TicketData.modules } else { $null }
+    $normTicketMods = ConvertTo-NormalizedModulesCsv -Value $rawTicketMods
+    $safeTicketMods = Assert-SafePackValue -Value $normTicketMods -FieldName "ticket modules" -AllowComma
+
+    $resolvedPack = if ($safeExplicitPack) { $safeExplicitPack } elseif ($safeTicketPack) { $safeTicketPack } else { "full" }
+    $resolvedModules = if ($safeExplicitMods) {
+        $safeExplicitMods
+    } elseif ((-not $safeExplicitPack -or $safeExplicitPack -eq $safeTicketPack) -and $safeTicketMods) {
+        $safeTicketMods
+    } else {
+        ""
+    }
+
+    return [PSCustomObject]@{
+        Pack    = $resolvedPack
+        Modules = $resolvedModules
+    }
+}
+
+$Pack = Assert-SafePackValue -Value $Pack -FieldName "pack"
+$Modules = Assert-SafePackValue -Value (ConvertTo-NormalizedModulesCsv -Value $Modules) -FieldName "modules" -AllowComma
 
 # Enable TLS 1.2 for older Windows 10 / PowerShell 5.1 environments
 try {
@@ -36,6 +131,8 @@ if ($Help) {
     Write-Host "  -Code, -c <code-8-chars>   8-character ACS download code from https://uikode.com/member"
     Write-Host "  -Version, -v <version>     Install or rollback to specific version (e.g. v1.4.0 or 1.4.0)"
     Write-Host "  -LicenseKey, -k <key>      ACS license key (or set `$env:ACS_LICENSE_KEY)"
+    Write-Host "  -Pack, --pack <pack>       Install pack preset: full, medium, lite, custom (or `$env:ACS_PACK)"
+    Write-Host "  -Modules, --modules <csv>  Comma-separated module IDs (or `$env:ACS_MODULES)"
     Write-Host "  -ListVersions, -l          List all available releases on CDN"
     Write-Host "  -Help, -h                  Show this help screen"
     Write-Host ""
@@ -43,6 +140,8 @@ if ($Help) {
     Write-Host "  `$env:ACS_DOWNLOAD_CODE = 'CODE'   8-character single-use code from Member Area"
     Write-Host "  `$env:ACS_VERSION = 'v1.4.0'       Pinned version for piped iex execution"
     Write-Host "  `$env:ACS_LICENSE_KEY = 'KEY'      ACS license key for automated activation"
+    Write-Host "  `$env:ACS_PACK = 'lite'            Install pack preset (full, medium, lite, custom)"
+    Write-Host "  `$env:ACS_MODULES = 'a,b'          Comma-separated module IDs"
     Write-Host "  `$env:ACS_LIST = '1'               List available versions"
     Write-Host ""
     return
@@ -97,10 +196,10 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     $pwshCmd = Get-Command pwsh -ErrorAction SilentlyContinue
     if ($pwshCmd) {
         $pwshPath = $pwshCmd.Source
-    } elseif (Test-Path "$env:ProgramFiles\PowerShell\7\pwsh.exe") {
-        $pwshPath = "$env:ProgramFiles\PowerShell\7\pwsh.exe"
-    } elseif (Test-Path "${env:ProgramFiles(x86)}\PowerShell\7\pwsh.exe") {
-        $pwshPath = "${env:ProgramFiles(x86)}\PowerShell\7\pwsh.exe"
+    } elseif (Test-Path -LiteralPath (Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe")) {
+        $pwshPath = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
+    } elseif (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} "PowerShell\7\pwsh.exe")) {
+        $pwshPath = Join-Path ${env:ProgramFiles(x86)} "PowerShell\7\pwsh.exe"
     }
 
     # Relaunch in pwsh if available
@@ -109,7 +208,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         Write-Host "  Re-launching installer in pwsh..." -ForegroundColor Cyan
 
         # Reuse existing script file if running locally, or download to temp if piped
-        $isLocalFile = ($PSCommandPath -and (Test-Path $PSCommandPath))
+        $isLocalFile = ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath))
         $tempScript = if ($isLocalFile) { $PSCommandPath } else { Join-Path $env:TEMP "acs-install-relaunch.ps1" }
         try {
             if (-not $isLocalFile) {
@@ -128,7 +227,9 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
             if ($Version) { $childArgs += @("-Version", $Version) }
             if ($DownloadCode) { $childArgs += @("-Code", $DownloadCode) }
             if ($LicenseKey) { $childArgs += @("-LicenseKey", $LicenseKey) }
-            & $pwshPath @childArgs
+            if ($Pack) { $childArgs += @("-Pack", $Pack) }
+            if ($Modules) { $childArgs += @("-Modules", $Modules) }
+            & "$pwshPath" @childArgs
             $childExit = $LASTEXITCODE
             if ($childExit -ne 0) {
                 if ($PSCommandPath) {
@@ -142,6 +243,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
             $pipeEnv = ""
             if ($DownloadCode) { $pipeEnv += "`$env:ACS_DOWNLOAD_CODE='$DownloadCode'; " }
             if ($LicenseKey) { $pipeEnv += "`$env:ACS_LICENSE_KEY='$LicenseKey'; " }
+            if ($Pack) { $pipeEnv += "`$env:ACS_PACK='$Pack'; " }
+            if ($Modules) { $pipeEnv += "`$env:ACS_MODULES='$Modules'; " }
             & $pwshPath -NoProfile -ExecutionPolicy Bypass -Command "$pipeEnv try { irm https://dl.uikode.com/install.ps1 | iex } catch { irm https://raw.githubusercontent.com/andyvandaric/acs/main/install.ps1 | iex }"
             if ($LASTEXITCODE -ne 0) {
                 if ($PSCommandPath) {
@@ -151,13 +254,13 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
             }
         } finally {
             if (-not $isLocalFile) {
-                Remove-Item $tempScript -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "$tempScript" -Force -ErrorAction SilentlyContinue
             }
         }
 
         # Propagate PATH after pwsh finishes
-        $acsDir = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\bin"
-        if (((Test-Path "$acsDir\acs.exe") -or (Test-Path "$acsDir\acs-cli.exe")) -and ($env:Path -notlike "*$acsDir*")) {
+        $acsDir = if ($env:ACS_INSTALL_DIR) { $env:ACS_INSTALL_DIR } else { Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\bin" }
+        if (((Test-Path -LiteralPath (Join-Path $acsDir "acs.exe")) -or (Test-Path -LiteralPath (Join-Path $acsDir "acs-cli.exe"))) -and ($env:Path -notlike "*$acsDir*")) {
             $env:Path = "$acsDir;$env:Path"
         }
         return
@@ -172,7 +275,9 @@ function Install-ACS {
 param(
     [string]$TargetVersion,
     [string]$LicenseKey,
-    [string]$DownloadCode
+    [string]$DownloadCode,
+    [string]$Pack,
+    [string]$Modules
 )
 $ErrorActionPreference = "Stop"
 
@@ -184,7 +289,7 @@ if ($TargetVersion) {
     $PRIMARY_CDN_BASE = "https://dl.uikode.com/acs"
     $FALLBACK_CDN_BASE = "https://github.com/andyvandaric/acs/releases/latest/download"
 }
-$INSTALL_DIR = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\bin"
+$INSTALL_DIR = if ($env:ACS_INSTALL_DIR) { $env:ACS_INSTALL_DIR } else { Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\bin" }
 
 $isPS7 = ($PSVersionTable.PSVersion.Major -ge 7)
 $markOk = if ($isPS7) { "`u{2705} " } else { "[OK] " }
@@ -452,6 +557,12 @@ if ($DownloadCode) {
     $ticketPayload["code"] = $DownloadCode.Trim().ToUpper()
 } elseif ($LicenseKey) {
     $ticketPayload["license_key"] = $LicenseKey.Trim()
+    if ($Pack) {
+        $ticketPayload["pack"] = $Pack
+    }
+    if ($Modules) {
+        $ticketPayload["modules"] = @($Modules -split ',' | Where-Object { $_ -ne "" })
+    }
 }
 
 $ticketJson = $ticketPayload | ConvertTo-Json -Compress
@@ -466,14 +577,18 @@ try {
             if ($errJson.error) { $errMsg = $errJson.error }
         }
     } catch {}
-    Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "Gagal mendapatkan izin unduh dari server tiket: $errMsg`n`nPastikan Download Code Anda valid (didapatkan di https://uikode.com/member) dan lisensi berstatus aktif."
 }
 
 if (-not $ticketResp -or -not $ticketResp.success -or -not $ticketResp.data -or -not $ticketResp.data.download_url) {
-    Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "Respon server tiket tidak valid atau tidak memuat URL unduhan."
 }
+
+$packConfig = Resolve-TicketPackConfig -TicketData $ticketResp.data -ExplicitPack $Pack -ExplicitModules $Modules
+$resolvedPack = $packConfig.Pack
+$resolvedModules = $packConfig.Modules
 
 $downloadPath = $ticketResp.data.download_url
 $DOWNLOAD_STREAM_URL = if ($downloadPath.StartsWith("http")) { $downloadPath } else { "$API_BASE$downloadPath" }
@@ -485,13 +600,13 @@ Info "Downloading $FILE_NAME via authorized secure stream..."
 try {
     Invoke-StreamDownloadToFile -Url $DOWNLOAD_STREAM_URL -OutPath $TMP_PART
 } catch {
-    Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "Unduhan stream biner gagal: $($_.Exception.Message)"
 }
 
-$partSize = if (Test-Path $TMP_PART) { (Get-Item $TMP_PART).Length } else { 0 }
+$partSize = if (Test-Path -LiteralPath "$TMP_PART") { (Get-Item -LiteralPath "$TMP_PART").Length } else { 0 }
 if ($partSize -lt 1000000) {
-    Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "Unduhan biner gagal: ukuran file terlalu kecil atau kosong ($partSize bytes)."
 }
 
@@ -499,7 +614,7 @@ if ($partSize -lt 1000000) {
 if ($EXPECTED_SHA) {
     Info "Verifying SHA-256 integrity..."
     if (-not (Test-Sha256File -Path $TMP_PART -Expected $EXPECTED_SHA)) {
-        Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
         Err "SHA-256 mismatch! File rusak atau tidak valid. Expected: $EXPECTED_SHA. Aborted before install."
     }
     Ok "SHA-256 verified"
@@ -507,11 +622,11 @@ if ($EXPECTED_SHA) {
     Warn "Manifest SHA unavailable; size-guard only."
 }
 
-Move-Item -LiteralPath $TMP_PART -Destination $TMP_FILE -Force
+Move-Item -LiteralPath "$TMP_PART" -Destination "$TMP_FILE" -Force
 
-$dlSize = (Get-Item $TMP_FILE).Length
+$dlSize = (Get-Item -LiteralPath "$TMP_FILE").Length
 if ($dlSize -lt 1000000) {
-    Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "Download failed: file too small ($dlSize bytes)."
 }
 $dlMB = [math]::Round($dlSize / 1MB, 1)
@@ -530,17 +645,17 @@ if ($acsProcs) {
     Ok "Processes stopped"
 }
 
-New-Item -ItemType Directory -Path $INSTALL_DIR -Force | Out-Null
+New-Item -ItemType Directory -Path "$INSTALL_DIR" -Force | Out-Null
 $targetExe = Join-Path $INSTALL_DIR "acs.exe"
 Copy-Item $TMP_FILE $targetExe -Force
 
 # Clean up legacy acs-cli.exe if present
 $legacyExe = Join-Path $INSTALL_DIR "acs-cli.exe"
-if (Test-Path $legacyExe) {
+if (Test-Path -LiteralPath "$legacyExe") {
     Remove-Item $legacyExe -Force -ErrorAction SilentlyContinue
 }
 
-Remove-Item -Recurse -Force $TMP_DIR -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
 Ok "Installed: $targetExe"
 Info "Initializing ACS CLI & environment..."
 
@@ -548,7 +663,7 @@ Info "Initializing ACS CLI & environment..."
 # Idempotent: `acs persona deploy` writes ~/.claude/commands/*.md.
 # Non-fatal: older pinned binaries may lack the subcommand — installer continues.
 try {
-    & $targetExe persona deploy 2>&1 | Out-Null
+    & "$targetExe" persona deploy 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) {
         Ok "Persona commands deployed"
     } else {
@@ -562,14 +677,14 @@ try {
 $userProfile = [Environment]::GetFolderPath("UserProfile")
 $acsBin = $INSTALL_DIR
 $envBin = Join-Path $userProfile ".acs\env\bin"
-if (-not (Test-Path $envBin)) {
-    New-Item -ItemType Directory -Path $envBin -Force | Out-Null
+if (-not (Test-Path -LiteralPath "$envBin")) {
+    New-Item -ItemType Directory -Path "$envBin" -Force | Out-Null
 }
 
 $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $pathParts = @()
 if ($currentPath) {
-    $pathParts = $currentPath -split ';' | Where-Object { $_ -and -not (Test-Path $_ -PathType Leaf) }
+    $pathParts = $currentPath -split ';' | Where-Object { $_ -and -not (Test-Path -LiteralPath $_ -PathType Leaf) }
 }
 
 $targetDirs = @($acsBin, $envBin)
@@ -754,15 +869,27 @@ foreach ($dir in @($acsDataDir, $acsRoot)) {
 
 # --- Configure Stack with License Verification -------------------------------
 Write-Host ""
-Info "Configuring ACS agentic stack..."
+if ($resolvedModules) {
+    Info "Configuring ACS agentic stack (pack: $resolvedPack, modules: $resolvedModules)..."
+} elseif ($resolvedPack) {
+    Info "Configuring ACS agentic stack (pack: $resolvedPack)..."
+} else {
+    Info "Configuring ACS agentic stack..."
+}
 $setupArgs = @()
 if ($LicenseKey) {
     $setupArgs += "--license-key", $LicenseKey
 }
+if ($resolvedPack) {
+    $setupArgs += "--pack", $resolvedPack
+}
+if ($resolvedModules) {
+    $setupArgs += "--modules", $resolvedModules
+}
 
 $setupExitCode = 1
 try {
-    & $targetExe setup @setupArgs
+    & "$targetExe" setup @setupArgs
     $setupExitCode = $LASTEXITCODE
 } catch {
     $setupExitCode = 1
@@ -787,13 +914,13 @@ if ($setupExitCode -eq 0) {
 
     # Auto-start background stack
     try {
-        & $targetExe start 2>&1 | Out-Null
+        & "$targetExe" start 2>&1 | Out-Null
         Ok "ACS background services started"
     } catch { }
 
     # --- Verify & Status -----------------------------------------------------
     Write-Host ""
-    $acsVersion = & $targetExe version 2>$null
+    $acsVersion = & "$targetExe" version 2>$null
     if ($acsVersion) {
         $acsVersion = $acsVersion -replace '^(acs|acs-cli)\s*', ''
         Ok "acs v$acsVersion ready!"
@@ -826,7 +953,7 @@ if ($setupExitCode -eq 0) {
 
 # --- Run with error capture ---------------------------------------------------
 try {
-    Install-ACS -TargetVersion $Version -LicenseKey $LicenseKey -DownloadCode $DownloadCode
+    Install-ACS -TargetVersion $Version -LicenseKey $LicenseKey -DownloadCode $DownloadCode -Pack $Pack -Modules $Modules
 } catch {
     Write-Host ""
     Write-Host ("-" * 36) -ForegroundColor Red
@@ -842,7 +969,7 @@ try {
 }
 
 # Ensure PATH is available in the caller's session
-$_acsDir = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\bin"
-if ((Test-Path "$_acsDir\acs.exe") -and ($env:Path -notlike "*$_acsDir*")) {
+$_acsDir = if ($env:ACS_INSTALL_DIR) { $env:ACS_INSTALL_DIR } else { Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\bin" }
+if ((Test-Path -LiteralPath (Join-Path $_acsDir "acs.exe")) -and ($env:Path -notlike "*$_acsDir*")) {
     $env:Path = "$_acsDir;$env:Path"
 }
