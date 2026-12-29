@@ -6,7 +6,7 @@ set -eu
 set -o pipefail 2>/dev/null || true
 
 PRIMARY_CDN_BASE="https://dl.uikode.com/acs"
-FALLBACK_CDN_BASE="https://github.com/andyvandaric/acs/releases/latest/download"
+FALLBACK_CDN_BASE="https://dl.uikode.com"
 INSTALL_DIR="${HOME}/.acs/bin"
 
 if [ -t 1 ]; then
@@ -95,106 +95,60 @@ parse_ticket_json() {
     return 1
   fi
 
-  local py_bin="${PY_CMD:-}"
-  if [[ -z "$py_bin" ]]; then
-    if command -v python3 >/dev/null 2>&1; then
-      py_bin="python3"
-    elif command -v python >/dev/null 2>&1; then
-      py_bin="python"
-    fi
-  fi
-
-  local parsed=""
-  if command -v jq >/dev/null 2>&1; then
-    parsed="$(printf '%s' "$raw_json" | jq -r '
-      if (.success == true) and ((.data.download_url // "") | length > 0) then
-        "OK\n" + (.data.download_url // "") + "\n" + (.data.pack // "") + "\n" + (
-          if (.data.modules | type) == "array" then (.data.modules | map(tostring) | join(","))
-          elif (.data.modules | type) == "string" then .data.modules
-          else ""
-          end
-        )
-      else
-        "ERR\n" + (.error // "Respon server tidak valid")
-      end
-    ' 2>/dev/null || true)"
-  elif [[ -n "$py_bin" ]]; then
-    parsed="$("$py_bin" -c '
-import sys, json
-try:
-    data = json.loads(sys.stdin.read())
-    if data.get("success") and isinstance(data.get("data"), dict) and data["data"].get("download_url"):
-        d = data["data"]
-        mods = d.get("modules")
-        if isinstance(mods, list):
-            mods_s = ",".join(str(x).strip() for x in mods if x is not None and str(x).strip())
-        elif isinstance(mods, str):
-            mods_s = mods.strip()
-        else:
-            mods_s = ""
-        pack_s = str(d.get("pack") or "").strip()
-        print("OK")
-        print(str(d.get("download_url", "")).strip())
-        print(pack_s)
-        print(mods_s)
-    else:
-        print("ERR")
-        print(str(data.get("error", "Respon server tidak valid")))
-except Exception as e:
-    print("ERR")
-    print(str(e))
-' <<< "$raw_json" 2>/dev/null || true)"
-  else
-    local flat_json
-    flat_json="$(printf '%s' "$raw_json" | tr '\r\n\t' '   ')"
-    parsed="$(awk -v s="$flat_json" '
-      function extract_str(src, key,    re, val) {
-        re = "\"" key "\"[ ]*:[ ]*\"[^\"]*\""
-        if (match(src, re)) {
-          val = substr(src, RSTART, RLENGTH)
-          sub("^\"" key "\"[ ]*:[ ]*\"", "", val)
-          sub("\"$", "", val)
-          return val
-        }
-        return ""
+  # Pre-download ticket parse is script-side by necessity (the acs binary
+  # does not exist yet); awk-only, no python/jq dependency. The manifest
+  # is parsed and verified by the downloaded binary (chunk 8.3 surface).
+  local flat_json
+  flat_json="$(printf '%s' "$raw_json" | tr '\r\n\t' '   ')"
+  # Ticket payload on stdin, never in awk argv.
+  parsed="$(printf '%s' "$flat_json" | awk '
+    function extract_str(src, key,    re, val) {
+      re = "\"" key "\"[ ]*:[ ]*\"[^\"]*\""
+      if (match(src, re)) {
+        val = substr(src, RSTART, RLENGTH)
+        sub("^\"" key "\"[ ]*:[ ]*\"", "", val)
+        sub("\"$", "", val)
+        return val
       }
-      function extract_arr(src, key,    re, val) {
-        re = "\"" key "\"[ ]*:[ ]*\\[[^\\]]*\\]"
-        if (match(src, re)) {
-          val = substr(src, RSTART, RLENGTH)
-          sub("^\"" key "\"[ ]*:[ ]*\\[", "", val)
-          sub("\\]$", "", val)
-          gsub(/[" ]/, "", val)
-          return val
-        }
-        return ""
+      return ""
+    }
+    function extract_arr(src, key,    re, val) {
+      re = "\"" key "\"[ ]*:[ ]*\\[[^\\]]*\\]"
+      if (match(src, re)) {
+        val = substr(src, RSTART, RLENGTH)
+        sub("^\"" key "\"[ ]*:[ ]*\\[", "", val)
+        sub("\\]$", "", val)
+        gsub(/[" ]/, "", val)
+        return val
       }
-      BEGIN {
-        if (match(s, /"success"[ ]*:[ ]*true/)) {
-          url = extract_str(s, "download_url")
-          if (url == "") {
-            print "ERR"
-            print "Respon server tidak valid"
-            exit 0
-          }
-          pk = extract_str(s, "pack")
-          mods = extract_arr(s, "modules")
-          if (mods == "") {
-            mods = extract_str(s, "modules")
-          }
-          print "OK"
-          print url
-          print pk
-          print mods
-        } else {
-          err = extract_str(s, "error")
-          if (err == "") err = "Respon server tidak valid"
+      return ""
+    }
+    {
+      s = $0
+      if (match(s, /"success"[ ]*:[ ]*true/)) {
+        url = extract_str(s, "download_url")
+        if (url == "") {
           print "ERR"
-          print err
+          print "Respon server tidak valid"
+          exit 0
         }
+        pk = extract_str(s, "pack")
+        mods = extract_arr(s, "modules")
+        if (mods == "") {
+          mods = extract_str(s, "modules")
+        }
+        print "OK"
+        print url
+        print pk
+        print mods
+      } else {
+        err = extract_str(s, "error")
+        if (err == "") err = "Respon server tidak valid"
+        print "ERR"
+        print err
       }
-    ')"
-  fi
+    }
+  ')"
 
   local status=""
   status="$(printf '%s\n' "$parsed" | sed -n '1p')"
@@ -205,6 +159,7 @@ except Exception as e:
   fi
 
   TICKET_DOWNLOAD_URL="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  TICKET_DOWNLOAD_URL="${TICKET_DOWNLOAD_URL//\\\//\/}"
   TICKET_PACK="$(printf '%s\n' "$parsed" | sed -n '3p')"
   TICKET_MODULES="$(normalize_csv_modules "$(printf '%s\n' "$parsed" | sed -n '4p')")"
 
@@ -262,13 +217,13 @@ while [[ $# -gt 0 ]]; do
       echo "ACS — Universal Installer"
       echo ""
       echo "Usage:"
-      echo "  ./install.sh -c <CODE> [options]"
+      echo "  ACS_DOWNLOAD_CODE=<CODE> ./install.sh [options]"
       echo "  ACS_DOWNLOAD_CODE='<CODE>' curl -fsSL https://dl.uikode.com/install.sh | bash"
       echo ""
       echo "Options:"
-      echo "  -c, --code <code-8-chars>   8-character ACS download code from https://uikode.com/member"
+      echo "  -c, --code <code-8-chars>   Deprecated: argv-visible; prefer ACS_DOWNLOAD_CODE env"
       echo "  -v, --version <version>     Install or rollback to specific version (e.g. v1.4.0 or 1.4.0)"
-      echo "  -k, --license-key <key>     ACS license key (or set ACS_LICENSE_KEY)"
+      echo "  -k, --license-key <key>     Deprecated: argv-visible; prefer ACS_LICENSE_KEY env"
       echo "  --pack <pack>               Install pack preset: full, medium, lite, custom (or ACS_PACK)"
       echo "  --modules <csv>             Comma-separated module IDs (or ACS_MODULES)"
       echo "  -l, --list, --list-versions List all available releases on CDN"
@@ -317,37 +272,16 @@ if [[ "$LIST_VERSIONS" == "true" ]]; then
   echo "────────────────────────────────────"
   echo ""
   VERSIONS_JSON="$(curl -fsSL --connect-timeout 10 --max-time 15 "https://dl.uikode.com/acs/versions.json" 2>/dev/null || curl -fsSL --connect-timeout 10 --max-time 15 "https://dl.uikode.com/versions.json" 2>/dev/null || true)"
-  PY_BIN=""
-  if command -v python3 >/dev/null 2>&1; then
-    PY_BIN="python3"
-  elif command -v python >/dev/null 2>&1; then
-    PY_BIN="python"
+  if [[ -z "$VERSIONS_JSON" ]]; then
+    err "Could not fetch the release list from dl.uikode.com (network or CDN unavailable)."
   fi
-
-  if [[ -n "$VERSIONS_JSON" && -n "$PY_BIN" ]]; then
-    echo "$VERSIONS_JSON" | "$PY_BIN" -c '
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    latest = data.get("latest", "")
-    versions = data.get("versions", [])
-    if latest:
-        print("  Latest Version: " + str(latest))
-        print("")
-    print("  Available Releases:")
-    for v in versions:
-        marker = " (latest)" if v == latest else ""
-        print("    - " + str(v) + marker)
-except Exception:
-    pass
-' 2>/dev/null || true
-  else
-    echo "  Latest Version: v1.6.0"
+  LATEST_VERSION="$(printf '%s' "$VERSIONS_JSON" | sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [[ -n "$LATEST_VERSION" ]]; then
+    echo "  Latest Version: $LATEST_VERSION"
     echo ""
-    echo "  Available Releases:"
-    echo "    - v1.6.0 (latest)"
-    echo "    - v1.4.0"
   fi
+  echo "  Available Releases:"
+  printf '%s' "$VERSIONS_JSON" | sed -n 's/.*"versions"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | sed -n 's/.*"\(v[0-9][0-9A-Za-z.+-]*\)".*/    - \1/p'
   echo ""
   echo "  To install or rollback to a specific version:"
   echo "    curl -fsSL https://dl.uikode.com/install.sh | ACS_VERSION=v1.4.0 bash"
@@ -363,7 +297,7 @@ if [[ -n "$VERSION_ARG" ]]; then
     *)  TAG="v$VERSION_ARG" ;;
   esac
   PRIMARY_CDN_BASE="https://dl.uikode.com/acs/${TAG}"
-  FALLBACK_CDN_BASE="https://github.com/andyvandaric/acs/releases/download/${TAG}"
+  FALLBACK_CDN_BASE="https://dl.uikode.com/${TAG}"
 fi
 
 echo ""
@@ -422,89 +356,36 @@ PLATFORM="$(detect_platform)"
 info "Platform: $PLATFORM"
 
 # ─── Fetch manifest for SHA-256 integrity (Dual-Track) ───────────────────────
+# The manifest is saved to a file and parsed/verified by the downloaded acs
+# binary itself (--parse-install-manifest / --verify-install, chunk 8.3).
+# No manifest = no expected SHA = hard fail before the single-use download
+# code is consumed; SHA verification is never silently skipped.
 echo ""
 info "Fetching release manifest..."
 
+TMP_DIR="$(mktemp -d)"
+trap cleanup_tmp EXIT
+MANIFEST_FILE="${TMP_DIR}/manifest.json"
 MANIFEST_URL="${PRIMARY_CDN_BASE}/manifest.json"
 FALLBACK_MANIFEST_URL="${FALLBACK_CDN_BASE}/manifest.json"
 
-MANIFEST="$(curl -fsSL --connect-timeout 10 --max-time 15 "${MANIFEST_URL}" 2>/dev/null || true)"
-if [[ -z "$MANIFEST" ]]; then
-  warn "Primary CDN manifest fetch failed. Attempting fallback to GitHub Releases manifest..."
-  MANIFEST="$(curl -fsSL --connect-timeout 10 --max-time 15 "${FALLBACK_MANIFEST_URL}" 2>/dev/null || true)"
+if ! curl -fsSL --connect-timeout 10 --max-time 15 "${MANIFEST_URL}" -o "${MANIFEST_FILE}" 2>/dev/null || [[ ! -s "${MANIFEST_FILE}" ]]; then
+  warn "Primary CDN manifest fetch failed. Attempting fallback CDN manifest..."
+  if ! curl -fsSL --connect-timeout 10 --max-time 15 "${FALLBACK_MANIFEST_URL}" -o "${MANIFEST_FILE}" 2>/dev/null || [[ ! -s "${MANIFEST_FILE}" ]]; then
+    err "Release manifest unavailable from dl.uikode.com. SHA-256 verification cannot be skipped, so installation stops here (your download code was not used). Check the network and retry."
+  fi
 fi
 
 VERSION=""
 EXPECTED_SHA=""
 FILE_NAME="acs-${PLATFORM}"
-
-PY_CMD=""
-if command -v python3 >/dev/null 2>&1; then
-  PY_CMD="python3"
-elif command -v python >/dev/null 2>&1; then
-  PY_CMD="python"
-fi
-
-if [[ -n "$MANIFEST" && -n "$PY_CMD" ]]; then
-  VERSION="$(echo "$MANIFEST" | "$PY_CMD" -c "
-import sys, json
-try:
-    m = json.load(sys.stdin)
-    print(m.get('version', ''))
-except Exception:
-    pass
-" 2>/dev/null || true)"
-
-  EXPECTED_SHA="$(echo "$MANIFEST" | "$PY_CMD" -c "
-import sys, json
-try:
-    m = json.load(sys.stdin)
-    p = '${PLATFORM}'
-    for k in ['acs-' + p, 'acs-cli-' + p, 'acs-' + p + '.exe', 'acs-cli-' + p + '.exe']:
-        if 'files' in m and k in m['files']:
-            print(m['files'][k])
-            break
-        elif 'artifacts' in m and p in m['artifacts']:
-            print(m['artifacts'][p].get('sha256', ''))
-            break
-except Exception:
-    pass
-" 2>/dev/null || true)"
-
-  DETECTED_FILE="$(echo "$MANIFEST" | "$PY_CMD" -c "
-import sys, json
-try:
-    m = json.load(sys.stdin)
-    p = '${PLATFORM}'
-    if 'artifacts' in m and p in m['artifacts'] and m['artifacts'][p].get('file'):
-        print(m['artifacts'][p]['file'])
-    elif 'files' in m:
-        for k in ['acs-' + p, 'acs-cli-' + p]:
-            if k in m['files']:
-                print(k)
-                break
-except Exception:
-    pass
-" 2>/dev/null || true)"
-
-  if [[ -n "$DETECTED_FILE" ]]; then
-    FILE_NAME="$DETECTED_FILE"
-  fi
-fi
-
-if [[ -n "$VERSION" ]]; then
-  ok "Latest version: v${VERSION}"
-fi
-
 info "Artifact: ${FILE_NAME}"
 
 # ─── Download binary (Authorized Ticket Stream) ──────────────────────────────
 # WHY: Zero-leak gate — direct static downloads are prohibited. Binary is streamed
 # only to clients holding a valid single-use ticket bound to their terminal IP.
 echo ""
-TMP_DIR="$(mktemp -d)"
 TMP_FILE="${TMP_DIR}/${FILE_NAME}"
-trap cleanup_tmp EXIT
 
 API_BASE="${ACS_API_URL:-https://api.uikode.com}"
 API_BASE="${API_BASE%/}"
@@ -534,10 +415,14 @@ else
   REQ_PAYLOAD="${REQ_PAYLOAD}}"
 fi
 
-TICKET_JSON="$(curl -fsSL --connect-timeout 15 --max-time 45 \
+# Payload (download code / license key) travels on stdin, never in curl argv.
+TICKET_JSON="$(printf '%s' "$REQ_PAYLOAD" | curl -fsSL --connect-timeout 15 --max-time 45 \
   -X POST "${API_BASE}/api/v1/download/ticket" \
   -H "Content-Type: application/json" \
-  -d "$REQ_PAYLOAD" 2>/dev/null || true)"
+  --data-binary @- 2>/dev/null || true)"
+REQ_PAYLOAD=""
+DOWNLOAD_CODE=""
+unset ACS_DOWNLOAD_CODE
 
 if ! parse_ticket_json "$TICKET_JSON"; then
   err "Gagal mendapatkan izin unduh dari server tiket: ${TICKET_ERR:-Kode tidak valid atau server tidak merespons}.
@@ -577,23 +462,27 @@ if [[ "$DL_SIZE" -lt 1000000 ]]; then
 fi
 ok "Downloaded: $(awk -v size="$DL_SIZE" 'BEGIN { printf "%.1f", size / 1048576 }') MB"
 
-# ─── Verify SHA-256 ──────────────────────────────────────────────────────────
-if [[ -n "$EXPECTED_SHA" ]]; then
-  info "Verifying SHA-256 integrity..."
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(sha256sum "$TMP_FILE" | cut -d' ' -f1)"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(shasum -a 256 "$TMP_FILE" | cut -d' ' -f1)"
-  else
-    warn "No sha256sum/shasum found — skipping integrity check"
-    ACTUAL_SHA="$EXPECTED_SHA"
-  fi
-
-  if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-    err "SHA-256 mismatch! Expected: $EXPECTED_SHA, Got: $ACTUAL_SHA"
-  fi
-  ok "SHA-256 verified"
+# ─── Verify SHA-256 via the downloaded binary (chunk 8.3 surface) ───────────
+# Sequence, never an alternative: the binary parses the manifest and
+# self-verifies; any failure (parse error, mismatch, binary cannot run)
+# hard-fails. There is no sha-tool fallback and no silent skip.
+info "Verifying SHA-256 integrity (acs --parse-install-manifest + --verify-install)..."
+chmod +x "$TMP_FILE"
+if ! PARSED_MANIFEST="$("$TMP_FILE" --parse-install-manifest "$MANIFEST_FILE" 2>"${TMP_DIR}/parse.err")"; then
+  err "Manifest parse failed: $(cat "${TMP_DIR}/parse.err" 2>/dev/null). SHA-256 verification cannot be skipped; installation aborted before install."
 fi
+VERSION="$(printf '%s' "$PARSED_MANIFEST" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+EXPECTED_SHA="$(printf '%s' "$PARSED_MANIFEST" | sed -n 's/.*"expected_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p')"
+if [[ -z "$EXPECTED_SHA" ]]; then
+  err "PARSE_FIELD_MISSING: expected_sha256 absent for ${PLATFORM}. SHA-256 verification cannot be skipped; installation aborted before install."
+fi
+if [[ -n "$VERSION" ]]; then
+  ok "Latest version: v${VERSION}"
+fi
+if ! "$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE"; then
+  err "SHA-256 verification failed (see VERIFY_* error above). Installation aborted before install."
+fi
+ok "SHA-256 verified"
 
 # ─── Install ─────────────────────────────────────────────────────────────────
 echo ""
@@ -621,30 +510,31 @@ ok "Installed: ${INSTALL_DIR}/acs"
 # call site and NEVER fails the binary install. Idempotent: downloads
 # complete before anything is placed, and placement overwrites in place.
 desktop_manifest_sha() {
+  # Expected SHA for a desktop artifact key from the saved manifest file.
+  # Empty output means unverifiable; the caller then skips the integration
+  # instead of placing unverified files (no silent SHA skip).
   local key="$1"
-  [[ -n "${MANIFEST:-}" && -n "${PY_CMD:-}" ]] || { echo ""; return 0; }
-  echo "$MANIFEST" | "$PY_CMD" -c "
-import json, sys
-try:
-    d = json.loads(sys.stdin.read())
-    print(d.get('artifacts', {}).get(sys.argv[1], {}).get('sha256', ''))
-except Exception:
-    print('')
-" "$key" 2>/dev/null || echo ""
+  [[ -s "${MANIFEST_FILE:-}" ]] || { echo ""; return 0; }
+  tr '\n' ' ' < "$MANIFEST_FILE" | awk -v key="$key" '
+    {
+      pat = "\"" key "\"[ ]*:[ ]*\\{[^}]*\"sha256\"[ ]*:[ ]*\"[0-9a-fA-F]+\""
+      if (match($0, pat)) {
+        seg = substr($0, RSTART, RLENGTH)
+        sub(/.*\"sha256\"[ ]*:[ ]*\"/, "", seg)
+        sub(/\"$/, "", seg)
+        print seg
+      }
+    }'
 }
 
-desktop_file_sha() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | cut -d' ' -f1
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | cut -d' ' -f1
-  else
-    echo ""
-  fi
+desktop_verify_file() {
+  # $1 = file, $2 = expected sha256; verified by the installed acs binary.
+  [[ -n "${2:-}" ]] || return 1
+  "${INSTALL_DIR}/acs" --verify-install "$1" "$2" >/dev/null 2>&1
 }
 
 install_desktop_integration() {
-  local os_name data_home icon_root app_dir base tmp_dir size file dest expected actual
+  local os_name data_home icon_root app_dir base tmp_dir size file dest expected
   os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
   [[ "$os_name" == "linux" ]] || return 0
   data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
@@ -661,12 +551,9 @@ install_desktop_integration() {
     fi
   fi
   expected="$(desktop_manifest_sha "desktop-entry")"
-  if [[ -n "$expected" ]]; then
-    actual="$(desktop_file_sha "${tmp_dir}/acs.desktop")"
-    if [[ "$actual" != "$expected" ]]; then
-      rm -rf "$tmp_dir"
-      return 1
-    fi
+  if ! desktop_verify_file "${tmp_dir}/acs.desktop" "$expected"; then
+    rm -rf "$tmp_dir"
+    return 1
   fi
   for size in 16 24 32 48 64 128 256 512; do
     file="acs-${size}.png"
@@ -675,12 +562,9 @@ install_desktop_integration() {
       return 1
     fi
     expected="$(desktop_manifest_sha "icon-${size}")"
-    if [[ -n "$expected" ]]; then
-      actual="$(desktop_file_sha "${tmp_dir}/${file}")"
-      if [[ "$actual" != "$expected" ]]; then
-        rm -rf "$tmp_dir"
-        return 1
-      fi
+    if ! desktop_verify_file "${tmp_dir}/${file}" "$expected"; then
+      rm -rf "$tmp_dir"
+      return 1
     fi
   done
   mkdir -p "$app_dir" || { rm -rf "$tmp_dir"; return 1; }
@@ -765,7 +649,10 @@ if [[ ":$PATH:" != *":${INSTALL_DIR}:"* ]] || [[ ":$PATH:" != *":${ENV_BIN}:"* ]
   ensure_system_path
 fi
 
-# ─── Check Prerequisites & Configure Stack ──────────────────────────────────
+# ─── Check Prerequisites (advisory only) ────────────────────────────────────
+# Probe verdicts here are advisory: they never persist auto_start=false.
+# stack-config.json is written once, after setup, from the post-setup
+# re-probe (phase 07 single-writer rule); this script never writes it.
 echo ""
 info "Checking environment and prerequisites..."
 
@@ -787,13 +674,13 @@ fi
 if [ "$HAS_NODE_OR_BUN" = "true" ]; then
   ok "9router runtime available (Node/Bun found)"
 else
-  info "npm/bun not found — 9router AI proxy auto-start disabled (install bun or npm to enable)"
+  info "npm/bun not found yet (advisory) — setup installs/re-probes runtimes and owns the final stack-config"
 fi
 
 if [ "$HAS_HEADROOM" = "true" ]; then
   ok "headroom binary found"
 else
-  info "headroom not found — context compression proxy auto-start disabled (optional)"
+  info "headroom not found yet (advisory, optional) — setup re-probes and owns the final stack-config"
 fi
 
 if [ "$HAS_SYSTEMCTL" = "true" ]; then
@@ -801,44 +688,6 @@ if [ "$HAS_SYSTEMCTL" = "true" ]; then
 else
   info "systemctl not found (container/minimal Linux) — persistent service registration skipped"
 fi
-
-# Configure stack-config.json so background stack skips missing optional components
-# rather than attempting auto-repair or logging errors during activation
-AUTO_9ROUTER="true"
-if [ "$HAS_NODE_OR_BUN" = "false" ]; then
-  AUTO_9ROUTER="false"
-fi
-
-AUTO_HEADROOM="true"
-if [ "$HAS_HEADROOM" = "false" ]; then
-  AUTO_HEADROOM="false"
-fi
-
-for CFG_DIR in "${HOME}/.acs/data" "${HOME}/.acs"; do
-  mkdir -p "$CFG_DIR" 2>/dev/null || true
-  CFG_FILE="${CFG_DIR}/stack-config.json"
-  if [ ! -f "$CFG_FILE" ]; then
-    cat > "$CFG_FILE" <<EOF 2>/dev/null || true
-{
-  "auto_start": {
-    "9router": ${AUTO_9ROUTER},
-    "dashboard": true,
-    "scheduler": true,
-    "headroom": ${AUTO_HEADROOM},
-    "gateways": false
-  }
-}
-EOF
-  else
-    [ -w "$CFG_FILE" ] || chmod +w "$CFG_FILE" 2>/dev/null || true
-    if [ "$AUTO_9ROUTER" = "false" ]; then
-      sed 's/"9router":[[:space:]]*true/"9router": false/g' "$CFG_FILE" > "${CFG_FILE}.tmp" 2>/dev/null && mv "${CFG_FILE}.tmp" "$CFG_FILE" 2>/dev/null || rm -f "${CFG_FILE}.tmp"
-    fi
-    if [ "$AUTO_HEADROOM" = "false" ]; then
-      sed 's/"headroom":[[:space:]]*true/"headroom": false/g' "$CFG_FILE" > "${CFG_FILE}.tmp" 2>/dev/null && mv "${CFG_FILE}.tmp" "$CFG_FILE" 2>/dev/null || rm -f "${CFG_FILE}.tmp"
-    fi
-  fi
-done
 
 # ─── Configure Stack with License Verification ─────────────────────────────
 echo ""
@@ -850,9 +699,7 @@ else
   info "Configuring ACS agentic stack..."
 fi
 SETUP_ARGS=()
-if [[ -n "${LICENSE_KEY:-}" ]]; then
-  SETUP_ARGS+=("--license-key" "$LICENSE_KEY")
-fi
+# License key reaches setup via env only, never in setup argv.
 if [[ -n "${RESOLVED_PACK:-}" ]]; then
   SETUP_ARGS+=("--pack" "$RESOLVED_PACK")
 fi
@@ -860,7 +707,9 @@ if [[ -n "${RESOLVED_MODULES:-}" ]]; then
   SETUP_ARGS+=("--modules" "$RESOLVED_MODULES")
 fi
 
-if "${INSTALL_DIR}/acs" setup "${SETUP_ARGS[@]}"; then
+if ACS_LICENSE_KEY="${LICENSE_KEY:-}" "${INSTALL_DIR}/acs" setup "${SETUP_ARGS[@]}"; then
+  LICENSE_KEY=""
+  unset ACS_LICENSE_KEY
   # ─── Register as persistent service only after setup succeeds ────────────
   echo ""
   if [ "$HAS_SYSTEMCTL" = "true" ]; then

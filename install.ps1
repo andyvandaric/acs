@@ -1,6 +1,6 @@
 # install.ps1 - Install ACS for Windows
 # Usage: $env:ACS_DOWNLOAD_CODE="<CODE>"; irm https://dl.uikode.com/install.ps1 | iex
-# Or:    pwsh -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Code <CODE>
+# Or:    $env:ACS_DOWNLOAD_CODE="<CODE>"; pwsh -NoProfile -ExecutionPolicy Bypass -File install.ps1
 
 param(
     [Alias("v")]
@@ -124,13 +124,13 @@ if ($Help) {
     Write-Host "ACS - Universal Installer" -ForegroundColor Cyan
     Write-Host "------------------------------------"
     Write-Host "Usage:"
-    Write-Host "  .\install.ps1 -Code <CODE> [options]"
+    Write-Host "  `$env:ACS_DOWNLOAD_CODE='<CODE>'; .\install.ps1 [options]"
     Write-Host "  `$env:ACS_DOWNLOAD_CODE='<CODE>'; irm https://dl.uikode.com/install.ps1 | iex"
     Write-Host ""
     Write-Host "Options:"
-    Write-Host "  -Code, -c <code-8-chars>   8-character ACS download code from https://uikode.com/member"
+    Write-Host "  -Code, -c <code-8-chars>   Deprecated: argv-visible; prefer `$env:ACS_DOWNLOAD_CODE"
     Write-Host "  -Version, -v <version>     Install or rollback to specific version (e.g. v1.4.0 or 1.4.0)"
-    Write-Host "  -LicenseKey, -k <key>      ACS license key (or set `$env:ACS_LICENSE_KEY)"
+    Write-Host "  -LicenseKey, -k <key>      Deprecated: argv-visible; prefer `$env:ACS_LICENSE_KEY"
     Write-Host "  -Pack, --pack <pack>       Install pack preset: full, medium, lite, custom (or `$env:ACS_PACK)"
     Write-Host "  -Modules, --modules <csv>  Comma-separated module IDs (or `$env:ACS_MODULES)"
     Write-Host "  -ListVersions, -l          List all available releases on CDN"
@@ -216,19 +216,17 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
                 try {
                     Invoke-WebRequest -Uri "https://dl.uikode.com/acs/install.ps1" -OutFile $tempScript -UseBasicParsing -TimeoutSec 30
                 } catch {
-                    try {
-                        Invoke-WebRequest -Uri "https://dl.uikode.com/install.ps1" -OutFile $tempScript -UseBasicParsing -TimeoutSec 30
-                    } catch {
-                        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/andyvandaric/acs/main/install.ps1" -OutFile $tempScript -UseBasicParsing -TimeoutSec 30
-                    }
+                    Invoke-WebRequest -Uri "https://dl.uikode.com/install.ps1" -OutFile $tempScript -UseBasicParsing -TimeoutSec 30
                 }
             }
+            # Secrets travel via environment only: never in child argv
+            # (-Code/-LicenseKey) and never interpolated into -Command.
+            if ($Version) { $env:ACS_VERSION = $Version }
+            if ($DownloadCode) { $env:ACS_DOWNLOAD_CODE = $DownloadCode }
+            if ($LicenseKey) { $env:ACS_LICENSE_KEY = $LicenseKey }
+            if ($Pack) { $env:ACS_PACK = $Pack }
+            if ($Modules) { $env:ACS_MODULES = $Modules }
             $childArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $tempScript)
-            if ($Version) { $childArgs += @("-Version", $Version) }
-            if ($DownloadCode) { $childArgs += @("-Code", $DownloadCode) }
-            if ($LicenseKey) { $childArgs += @("-LicenseKey", $LicenseKey) }
-            if ($Pack) { $childArgs += @("-Pack", $Pack) }
-            if ($Modules) { $childArgs += @("-Modules", $Modules) }
             & "$pwshPath" @childArgs
             $childExit = $LASTEXITCODE
             if ($childExit -ne 0) {
@@ -240,12 +238,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         } catch {
             # Fallback: pipe method if script file launch fails completely
             Write-Host "  Retrying with pipe method..." -ForegroundColor Yellow
-            $pipeEnv = ""
-            if ($DownloadCode) { $pipeEnv += "`$env:ACS_DOWNLOAD_CODE='$DownloadCode'; " }
-            if ($LicenseKey) { $pipeEnv += "`$env:ACS_LICENSE_KEY='$LicenseKey'; " }
-            if ($Pack) { $pipeEnv += "`$env:ACS_PACK='$Pack'; " }
-            if ($Modules) { $pipeEnv += "`$env:ACS_MODULES='$Modules'; " }
-            & $pwshPath -NoProfile -ExecutionPolicy Bypass -Command "$pipeEnv try { irm https://dl.uikode.com/install.ps1 | iex } catch { irm https://raw.githubusercontent.com/andyvandaric/acs/main/install.ps1 | iex }"
+            # Env vars set above are inherited; -Command carries no secrets.
+            & $pwshPath -NoProfile -ExecutionPolicy Bypass -Command "try { irm https://dl.uikode.com/install.ps1 | iex } catch { irm https://dl.uikode.com/acs/install.ps1 | iex }"
             if ($LASTEXITCODE -ne 0) {
                 if ($PSCommandPath) {
                     exit $LASTEXITCODE
@@ -284,10 +278,10 @@ $ErrorActionPreference = "Stop"
 if ($TargetVersion) {
     $tag = if ($TargetVersion.StartsWith("v")) { $TargetVersion } else { "v$TargetVersion" }
     $PRIMARY_CDN_BASE = "https://dl.uikode.com/acs/$tag"
-    $FALLBACK_CDN_BASE = "https://github.com/andyvandaric/acs/releases/download/$tag"
+    $FALLBACK_CDN_BASE = "https://dl.uikode.com/$tag"
 } else {
     $PRIMARY_CDN_BASE = "https://dl.uikode.com/acs"
-    $FALLBACK_CDN_BASE = "https://github.com/andyvandaric/acs/releases/latest/download"
+    $FALLBACK_CDN_BASE = "https://dl.uikode.com"
 }
 $INSTALL_DIR = if ($env:ACS_INSTALL_DIR) { $env:ACS_INSTALL_DIR } else { Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\bin" }
 
@@ -350,64 +344,6 @@ $PLATFORM = "windows-$arch"
 $FILE_NAME = "acs-$PLATFORM.exe"
 Info "Platform: $PLATFORM"
 
-# --- Fetch manifest for SHA-256 integrity (Dual-Track) -----------------------
-Write-Host ""
-Info "Fetching release manifest..."
-
-$MANIFEST_URL = "$PRIMARY_CDN_BASE/manifest.json"
-$FALLBACK_MANIFEST_URL = "$FALLBACK_CDN_BASE/manifest.json"
-$EXPECTED_SHA = $null
-$VERSION = $null
-$manifest = $null
-
-try {
-    $manifest = Invoke-RestMethod -Uri $MANIFEST_URL -UseBasicParsing -TimeoutSec 15
-} catch {
-    Warn "Primary CDN manifest fetch failed: $($_.Exception.Message)"
-    Info "Attempting fallback to GitHub Releases manifest..."
-    try {
-        $manifest = Invoke-RestMethod -Uri $FALLBACK_MANIFEST_URL -UseBasicParsing -TimeoutSec 15
-    } catch {
-        Warn "Fallback manifest also unavailable ($($_.Exception.Message)). Proceeding..."
-    }
-}
-
-if ($manifest) {
-    if ($manifest.version) {
-        $VERSION = $manifest.version
-        Ok "Latest version: v$VERSION"
-    }
-    # Support both manifest formats and naming conventions (acs- vs acs-cli-):
-    $candidates = @($FILE_NAME, "acs-cli-$PLATFORM.exe", "acs-$PLATFORM", "acs-cli-$PLATFORM")
-    if ($manifest.files) {
-        foreach ($c in $candidates) {
-            if ($manifest.files.PSObject.Properties[$c]) {
-                $EXPECTED_SHA = $manifest.files.$c
-                $FILE_NAME = $c
-                break
-            }
-        }
-    } elseif ($manifest.artifacts) {
-        if ($manifest.artifacts.PSObject.Properties[$PLATFORM]) {
-            $EXPECTED_SHA = $manifest.artifacts.$PLATFORM.sha256
-            if ($manifest.artifacts.$PLATFORM.file) {
-                $FILE_NAME = $manifest.artifacts.$PLATFORM.file
-            }
-        } else {
-            foreach ($c in $candidates) {
-                $matched = $manifest.artifacts | Where-Object { $_.file -eq $c }
-                if ($matched) {
-                    $EXPECTED_SHA = $matched.sha256
-                    $FILE_NAME = $matched.file
-                    break
-                }
-            }
-        }
-    }
-}
-
-Info "Artifact: $FILE_NAME"
-
 # WHY: Zero-OOM 80 KB chunked streaming to unverified .part file before SHA-256
 # verification; staging kanonis di LOCALAPPDATA (SSOT: repos/installer/install.ps1).
 function Get-StagingDir {
@@ -417,6 +353,44 @@ function Get-StagingDir {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     return $dir
 }
+
+# --- Fetch manifest for SHA-256 integrity (Dual-Track) -----------------------
+# The manifest is saved to a file and parsed/verified by the downloaded acs
+# binary itself (--parse-install-manifest / --verify-install, chunk 8.3).
+# No manifest = no expected SHA = hard fail before the single-use download
+# code is consumed; SHA verification is never silently skipped.
+Write-Host ""
+Info "Fetching release manifest..."
+
+$TMP_DIR = Get-StagingDir
+$MANIFEST_FILE = Join-Path $TMP_DIR "manifest.json"
+$MANIFEST_URL = "$PRIMARY_CDN_BASE/manifest.json"
+$FALLBACK_MANIFEST_URL = "$FALLBACK_CDN_BASE/manifest.json"
+$EXPECTED_SHA = $null
+$VERSION = $null
+
+$manifestFetched = $false
+try {
+    Invoke-WebRequest -Uri $MANIFEST_URL -OutFile $MANIFEST_FILE -UseBasicParsing -TimeoutSec 15
+    $manifestFetched = (Test-Path -LiteralPath $MANIFEST_FILE) -and ((Get-Item -LiteralPath $MANIFEST_FILE).Length -gt 0)
+} catch {
+    Warn "Primary CDN manifest fetch failed: $($_.Exception.Message)"
+}
+if (-not $manifestFetched) {
+    Info "Attempting fallback CDN manifest..."
+    try {
+        Invoke-WebRequest -Uri $FALLBACK_MANIFEST_URL -OutFile $MANIFEST_FILE -UseBasicParsing -TimeoutSec 15
+        $manifestFetched = (Test-Path -LiteralPath $MANIFEST_FILE) -and ((Get-Item -LiteralPath $MANIFEST_FILE).Length -gt 0)
+    } catch {
+        Warn "Fallback manifest also unavailable ($($_.Exception.Message))."
+    }
+}
+if (-not $manifestFetched) {
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
+    Err "Release manifest unavailable from dl.uikode.com. SHA-256 verification cannot be skipped, so installation stops here (your download code was not used). Check the network and retry."
+}
+
+Info "Artifact: $FILE_NAME"
 
 function Invoke-StreamDownloadToFile {
     param([string]$Url, [string]$OutPath)
@@ -524,25 +498,10 @@ function Invoke-StreamDownloadToFile {
     }
 }
 
-function Test-Sha256File {
-    param([string]$Path, [string]$Expected)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        $hash = $sha.ComputeHash($fs)
-        $actual = ([BitConverter]::ToString($hash) -replace '-','').ToLower()
-        return $actual -eq $Expected.ToLower()
-    } finally {
-        $fs.Dispose()
-        $sha.Dispose()
-    }
-}
-
 # --- Download binary (Authorized Ticket Stream) -----------------------------
 # WHY: Zero-leak gate — direct static downloads are prohibited. Binary is streamed
 # only to clients holding a valid single-use ticket bound to their terminal IP.
 Write-Host ""
-$TMP_DIR = Get-StagingDir
 $TMP_PART = Join-Path $TMP_DIR "$FILE_NAME.part"
 $TMP_FILE = Join-Path $TMP_DIR $FILE_NAME
 
@@ -566,6 +525,8 @@ if ($DownloadCode) {
 }
 
 $ticketJson = $ticketPayload | ConvertTo-Json -Compress
+$DownloadCode = $null
+Remove-Item Env:ACS_DOWNLOAD_CODE -ErrorAction SilentlyContinue
 $ticketResp = $null
 try {
     $ticketResp = Invoke-RestMethod -Uri "$API_BASE/api/v1/download/ticket" -Method Post -Body $ticketJson -ContentType "application/json" -TimeoutSec 45
@@ -610,19 +571,38 @@ if ($partSize -lt 1000000) {
     Err "Unduhan biner gagal: ukuran file terlalu kecil atau kosong ($partSize bytes)."
 }
 
-# Verify SHA-256 before atomic promotion to $TMP_FILE ----------------------
-if ($EXPECTED_SHA) {
-    Info "Verifying SHA-256 integrity..."
-    if (-not (Test-Sha256File -Path $TMP_PART -Expected $EXPECTED_SHA)) {
-        Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
-        Err "SHA-256 mismatch! File rusak atau tidak valid. Expected: $EXPECTED_SHA. Aborted before install."
-    }
-    Ok "SHA-256 verified"
-} else {
-    Warn "Manifest SHA unavailable; size-guard only."
-}
-
+# Verify SHA-256 via the downloaded binary (chunk 8.3 surface) -------------
+# Sequence, never an alternative: the binary parses the manifest and
+# self-verifies; any failure (parse error, mismatch, binary cannot run)
+# hard-fails before anything is copied into the install dir. There is no
+# in-script SHA fallback and no silent skip. The .part is first renamed to
+# its .exe name inside staging so Windows can execute the self-check.
 Move-Item -LiteralPath "$TMP_PART" -Destination "$TMP_FILE" -Force
+Info "Verifying SHA-256 integrity (acs --parse-install-manifest + --verify-install)..."
+$parsedManifest = $null
+try {
+    $parsedJson = & "$TMP_FILE" --parse-install-manifest "$MANIFEST_FILE"
+    if ($LASTEXITCODE -ne 0) { throw "parse exit $LASTEXITCODE" }
+    $parsedManifest = ($parsedJson -join "`n") | ConvertFrom-Json
+} catch {
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
+    Err "Manifest parse failed (see PARSE_* error above). SHA-256 verification cannot be skipped; installation aborted before install."
+}
+$VERSION = $parsedManifest.version
+$EXPECTED_SHA = $parsedManifest.expected_sha256
+if (-not $EXPECTED_SHA) {
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
+    Err "PARSE_FIELD_MISSING: expected_sha256 absent for $PLATFORM. SHA-256 verification cannot be skipped; installation aborted before install."
+}
+if ($VERSION) {
+    Ok "Latest version: v$VERSION"
+}
+& "$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE"
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
+    Err "SHA-256 verification failed (see VERIFY_* error above). Installation aborted before install."
+}
+Ok "SHA-256 verified"
 
 $dlSize = (Get-Item -LiteralPath "$TMP_FILE").Length
 if ($dlSize -lt 1000000) {
@@ -722,7 +702,10 @@ try {
     [Win32.NativeMethods]::SendMessageTimeout($HWND_BROADCAST, $WM_SETTINGCHANGE, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$result) | Out-Null
 } catch { }
 
-# --- Check Prerequisites & Configure Stack -----------------------------------
+# --- Check Prerequisites (advisory only) -------------------------------------
+# Probe verdicts here are advisory: they never persist auto_start=false.
+# stack-config.json is written once, after setup, from the post-setup
+# re-probe (phase 07 single-writer rule); this script never writes it.
 Write-Host ""
 Info "Checking environment and prerequisites..."
 
@@ -741,130 +724,13 @@ if (Get-Command "headroom" -ErrorAction SilentlyContinue) {
 if ($hasNodeOrBun) {
     Ok "9router runtime available (Node/Bun found)"
 } else {
-    Info "npm/bun not found - 9router proxy auto-start disabled (install bun or npm to enable)"
+    Info "npm/bun not found yet (advisory) - setup installs/re-probes runtimes and owns the final stack-config"
 }
 
 if ($hasHeadroom) {
     Ok "headroom binary found"
 } else {
-    Info "headroom not found - context compression proxy auto-start disabled (optional)"
-}
-
-$auto9router = if ($hasNodeOrBun) { "true" } else { "false" }
-$autoHeadroom = if ($hasHeadroom) { "true" } else { "false" }
-
-# Helper: resilient config file writer (handles read-only attributes, transient locks, and permissions)
-function Set-SafeConfigFile {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-        [Parameter(Mandatory = $true)]
-        [string]$Content
-    )
-
-    # Fast path: if file exists and content is identical, skip write entirely
-    if (Test-Path -LiteralPath $Path) {
-        try {
-            $current = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
-            if ($current -eq $Content) {
-                return $true
-            }
-        } catch { }
-
-        # Clear ReadOnly flag if set by prior sessions, backup tools, or ACLs
-        try {
-            $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-            if ($item -and $item.IsReadOnly) {
-                $item.IsReadOnly = $false
-            }
-        } catch { }
-    }
-
-    # Direct write with retry loop (handles transient locks e.g. AV scan or running processes)
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        try {
-            [System.IO.File]::WriteAllText($Path, $Content, [System.Text.Encoding]::UTF8)
-            return $true
-        } catch {
-            if ($attempt -lt 3) {
-                Start-Sleep -Milliseconds (150 * $attempt)
-            }
-        }
-    }
-
-    # Fallback 1: Atomic write via temporary file replacement
-    $parentDir = [System.IO.Path]::GetDirectoryName($Path)
-    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
-        try { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null } catch { }
-    }
-    $tmpFile = Join-Path $parentDir ("stack-cfg-tmp-" + [System.IO.Path]::GetRandomFileName() + ".json")
-    try {
-        [System.IO.File]::WriteAllText($tmpFile, $Content, [System.Text.Encoding]::UTF8)
-        Copy-Item -LiteralPath $tmpFile -Destination $Path -Force -ErrorAction Stop
-        Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-        return $true
-    } catch {
-        Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-        # Fallback 2: Set-Content -Force
-        try {
-            Set-Content -LiteralPath $Path -Value $Content -Encoding UTF8 -Force -ErrorAction Stop
-            return $true
-        } catch {
-            return $false
-        }
-    }
-}
-
-$acsDataDir = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs\data"
-$acsRoot = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".acs"
-foreach ($dir in @($acsDataDir, $acsRoot)) {
-    try {
-        if (-not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        }
-        $cfgPath = Join-Path $dir "stack-config.json"
-        if (-not (Test-Path -LiteralPath $cfgPath)) {
-            $cfgContent = @"
-{
-  "auto_start": {
-    "9router": $auto9router,
-    "dashboard": true,
-    "scheduler": true,
-    "headroom": $autoHeadroom,
-    "gateways": false
-  }
-}
-"@
-            $ok = Set-SafeConfigFile -Path $cfgPath -Content $cfgContent
-            if (-not $ok) {
-                Warn "Could not write initial $cfgPath (permissions restricted) - continuing setup"
-            }
-        } else {
-            $existing = $null
-            try {
-                $existing = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
-            } catch {
-                $existing = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction SilentlyContinue
-            }
-            if ($existing) {
-                $updated = $existing
-                if (-not $hasNodeOrBun) {
-                    $updated = $updated -replace '"9router":\s*true', '"9router": false'
-                }
-                if (-not $hasHeadroom) {
-                    $updated = $updated -replace '"headroom":\s*true', '"headroom": false'
-                }
-                if ($updated -ne $existing) {
-                    $ok = Set-SafeConfigFile -Path $cfgPath -Content $updated
-                    if (-not $ok) {
-                        Warn "Could not update $cfgPath (permissions restricted) - continuing setup"
-                    }
-                }
-            }
-        }
-    } catch {
-        Warn "Could not configure $dir\stack-config.json ($($_.Exception.Message)) - continuing setup"
-    }
+    Info "headroom not found yet (advisory, optional) - setup re-probes and owns the final stack-config"
 }
 
 # --- Configure Stack with License Verification -------------------------------
@@ -877,9 +743,7 @@ if ($resolvedModules) {
     Info "Configuring ACS agentic stack..."
 }
 $setupArgs = @()
-if ($LicenseKey) {
-    $setupArgs += "--license-key", $LicenseKey
-}
+# License key reaches setup via env only, never in setup argv.
 if ($resolvedPack) {
     $setupArgs += "--pack", $resolvedPack
 }
@@ -888,11 +752,20 @@ if ($resolvedModules) {
 }
 
 $setupExitCode = 1
+$priorLicenseEnv = $env:ACS_LICENSE_KEY
 try {
+    if ($LicenseKey) { $env:ACS_LICENSE_KEY = $LicenseKey }
     & "$targetExe" setup @setupArgs
     $setupExitCode = $LASTEXITCODE
 } catch {
     $setupExitCode = 1
+} finally {
+    if ($null -eq $priorLicenseEnv) {
+        Remove-Item Env:ACS_LICENSE_KEY -ErrorAction SilentlyContinue
+    } else {
+        $env:ACS_LICENSE_KEY = $priorLicenseEnv
+    }
+    $LicenseKey = $null
 }
 
 if ($setupExitCode -eq 0) {
