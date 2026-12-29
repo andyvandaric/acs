@@ -617,6 +617,10 @@ $resolvedPack = $packConfig.Pack
 $resolvedModules = $packConfig.Modules
 
 $downloadPath = $ticketResp.data.download_url
+if (-not $LicenseKey -and $ticketResp.data.license_key) {
+    $LicenseKey = [string]$ticketResp.data.license_key
+    $env:ACS_LICENSE_KEY = $LicenseKey
+}
 $DOWNLOAD_STREAM_URL = if ($downloadPath.StartsWith("http")) { $downloadPath } else { "$API_BASE$downloadPath" }
 Ok "Download ticket verified (expires in $($ticketResp.data.expires_in_seconds)s)"
 

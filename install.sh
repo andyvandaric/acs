@@ -469,6 +469,13 @@ else
 fi
 
 ok "Download ticket verified"
+if [ -z "${LICENSE_KEY:-}" ] && [ -n "${TICKET_JSON:-}" ]; then
+  TICKET_LIC="$(printf '%s' "$TICKET_JSON" | sed -n 's/.*"license_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  if [ -n "$TICKET_LIC" ]; then
+    LICENSE_KEY="$TICKET_LIC"
+    export ACS_LICENSE_KEY="$LICENSE_KEY"
+  fi
+fi
 info "Downloading ${FILE_NAME} via authorized secure stream..."
 
 if ! curl -fsSL --progress-bar --retry 3 --retry-connrefused --connect-timeout 15 --max-time 600 "${DOWNLOAD_STREAM_URL}" -o "${TMP_FILE}"; then
