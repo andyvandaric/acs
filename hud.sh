@@ -79,7 +79,7 @@ acs_hud_init() {
     ACS_HUD_START[$i]=0
   done
 
-  if [[ -z "${NO_COLOR:-}" && -t 1 ]]; then
+  if [[ -z "${NO_COLOR:-}" && ( -t 1 || "${ACS_HUD_FORCE_ANSI:-}" == "1" ) ]]; then
     ACS_HUD_USE_ANSI=1
     printf '\n'
     printf '  \033[36m    ___    ______ _____\033[0m\n'
@@ -233,6 +233,132 @@ acs_hud_stage() {
   else
     printf '  [%s] %s%s\n' "$st" "${ACS_HUD_TITLES[$idx]}" "${det:+ ($det)}"
   fi
+}
+
+_acs_hud_wrap() {
+  local txt="$1" max_w="$2"
+  (( max_w < 16 )) && max_w=16
+  local clean
+  clean="$(printf '%s' "$txt" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr -d '\r' | sed 's/\t/  /g')"
+  if [[ -z "$clean" ]]; then
+    printf '\n'
+    return 0
+  fi
+  local para line word rem
+  while IFS= read -r para || [[ -n "$para" ]]; do
+    if (( ${#para} <= max_w )); then
+      printf '%s\n' "$para"
+      continue
+    fi
+    line=""
+    for word in $para; do
+      if (( ${#word} > max_w )); then
+        if [[ -n "$line" ]]; then
+          printf '%s\n' "$line"
+          line=""
+        fi
+        rem="$word"
+        while (( ${#rem} > max_w )); do
+          printf '%s\n' "${rem:0:$max_w}"
+          rem="${rem:$max_w}"
+        done
+        [[ -n "$rem" ]] && line="$rem"
+        continue
+      fi
+      if [[ -z "$line" ]]; then
+        line="$word"
+      elif (( ${#line} + 1 + ${#word} <= max_w )); then
+        line="${line} ${word}"
+      else
+        printf '%s\n' "$line"
+        line="$word"
+      fi
+    done
+    [[ -n "$line" ]] && printf '%s\n' "$line"
+  done <<< "$clean"
+}
+
+acs_hud_summary() {
+  local status="${1:-success}" title="${2:-}"
+  shift 2 2>/dev/null || shift $# 2>/dev/null || true
+  local use_ansi=0 use_utf8=0
+  if [[ -z "${NO_COLOR:-}" && ( -t 1 || "${ACS_HUD_FORCE_ANSI:-}" == "1" ) ]]; then
+    use_ansi=1
+  fi
+  if [[ "${ACS_HUD_ASCII:-0}" != "1" && "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" =~ [Uu][Tt][Ff]-?8 ]]; then
+    use_utf8=1
+  fi
+  local term_w max_line_w box_w inner_w
+  term_w="$(_acs_hud_width)"
+  max_line_w=$((term_w - 1))
+  (( max_line_w < 39 )) && max_line_w=39
+  box_w=$((max_line_w - 4))
+  (( box_w > 64 )) && box_w=64
+  (( box_w < 20 )) && box_w=20
+  inner_w=$((box_w - 2))
+
+  local box_tl="+" box_tr="+" box_bl="+" box_br="+" box_h="-" box_v="|"
+  if (( use_utf8 == 1 )); then
+    box_tl="┌"; box_tr="┐"; box_bl="└"; box_br="┘"; box_h="─"; box_v="│"
+  fi
+
+  local tag color_code
+  case "$status" in
+    success)
+      [[ -z "$title" ]] && title="SUCCESS"
+      color_code="32"
+      if (( use_ansi == 1 && use_utf8 == 1 )); then tag="✓"; else tag="[OK]"; fi
+      ;;
+    partial)
+      [[ -z "$title" ]] && title="COMPLETE WITH WARNINGS"
+      color_code="33"
+      if (( use_ansi == 1 && use_utf8 == 1 )); then tag="▲"; else tag="[WARN]"; fi
+      ;;
+    *)
+      [[ -z "$title" ]] && title="FAILED"
+      color_code="31"
+      if (( use_ansi == 1 && use_utf8 == 1 )); then tag="✗"; else tag="[FAIL]"; fi
+      ;;
+  esac
+
+  local hdr=" ${tag} ${title} "
+  hdr="$(_acs_hud_trunc "$hdr" "$inner_w")"
+  local pad=$((box_w - ${#hdr} - 1))
+  (( pad < 1 )) && pad=1
+
+  printf '\n'
+  if (( use_ansi == 1 )); then
+    printf '  \033[%sm%s%s\033[1m%s\033[0m\033[%sm%s%s\033[0m\n' "$color_code" "$box_tl" "$box_h" "$hdr" "$color_code" "$(_acs_hud_repeat "$box_h" "$pad")" "$box_tr"
+  else
+    printf '  %s%s%s%s%s\n' "$box_tl" "$box_h" "$hdr" "$(_acs_hud_repeat "$box_h" "$pad")" "$box_tr"
+  fi
+
+  local arg row
+  local wrote=0
+  for arg in "$@"; do
+    while IFS= read -r row; do
+      wrote=1
+      if (( use_ansi == 1 )); then
+        printf '  \033[%sm%s\033[0m \033[1;37m%-*s\033[0m \033[%sm%s\033[0m\n' "$color_code" "$box_v" "$inner_w" "$row" "$color_code" "$box_v"
+      else
+        printf '  %s %-*s %s\n' "$box_v" "$inner_w" "$row" "$box_v"
+      fi
+    done < <(_acs_hud_wrap "$arg" "$inner_w")
+  done
+  if (( wrote == 0 )); then
+    if (( use_ansi == 1 )); then
+      printf '  \033[%sm%s\033[0m \033[1;37m%-*s\033[0m \033[%sm%s\033[0m\n' "$color_code" "$box_v" "$inner_w" "" "$color_code" "$box_v"
+    else
+      printf '  %s %-*s %s\n' "$box_v" "$inner_w" "" "$box_v"
+    fi
+  fi
+
+  if (( use_ansi == 1 )); then
+    printf '  \033[%sm%s%s%s\033[0m\n' "$color_code" "$box_bl" "$(_acs_hud_repeat "$box_h" "$box_w")" "$box_br"
+  else
+    printf '  %s%s%s\n' "$box_bl" "$(_acs_hud_repeat "$box_h" "$box_w")" "$box_br"
+  fi
+  printf '\n'
 }
 
 acs_cleanup_stale_cache() {

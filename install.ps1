@@ -347,13 +347,58 @@ function Warn($msg) {
         Write-Host "$script:markWarn$msg" -ForegroundColor Yellow
     }
 }
+$script:AcsHudErrorLogged = $false
+$script:AcsFailureHandled = $false
+$script:AcsSetupLogFile = ""
+
+function Show-InstallFailurePanel {
+    param([string]$Message)
+    $errText = ([string]$Message).Trim()
+    if (-not $errText) { $errText = "Unknown installation error." }
+    if ($script:AcsHudActive -and (Get-Command Add-AcsHudLog -ErrorAction SilentlyContinue)) {
+        if (-not $script:AcsHudErrorLogged) {
+            Add-AcsHudLog -Message "ERR: $errText"
+            $script:AcsHudErrorLogged = $true
+        }
+        if ($script:AcsHudCurrentStage -ge 0 -and (Get-Command Set-AcsHudStage -ErrorAction SilentlyContinue)) {
+            Set-AcsHudStage -Index $script:AcsHudCurrentStage -Status "fail"
+        }
+        $script:AcsHudActive = $false
+    }
+    $hintLines = New-Object System.Collections.Generic.List[string]
+    if ($errText -match '(?i)(code tidak valid|kode tidak valid|\b403\b|download code)') {
+        $hintLines.Add("Hint: Generate a fresh Download Code at https://uikode.com/member/id/download") | Out-Null
+    }
+    $hintLines.Add('Retry: $env:ACS_DOWNLOAD_CODE="<CODE>"; irm https://dl.uikode.com/install.ps1 | iex') | Out-Null
+    $logRef = if ($script:AcsSetupLogFile -and (Test-Path -LiteralPath $script:AcsSetupLogFile)) { $script:AcsSetupLogFile } else { "" }
+    if (Get-Command Show-AcsHudSummary -ErrorAction SilentlyContinue) {
+        Show-AcsHudSummary -Status "error" -Title "FAILED" -ErrorMessage $errText -Hint ($hintLines -join "`n") -LogPath $logRef
+    } else {
+        Write-Host ""
+        $w = 64
+        $iw = $w - 2
+        Write-Host ("  +" + "-" + " [FAIL] FAILED " + ("-" * ($w - 16)) + "+") -ForegroundColor Red
+        Write-Host ("  | " + ($errText.Substring(0, [math]::Min($iw, $errText.Length))).PadRight($iw) + " |") -ForegroundColor Red
+        if ($hintLines.Count -gt 0) {
+            Write-Host ("  | " + "".PadRight($iw) + " |") -ForegroundColor Red
+            foreach ($hl in $hintLines) {
+                $hlTrim = $hl.Substring(0, [math]::Min($iw, $hl.Length))
+                Write-Host ("  | " + $hlTrim.PadRight($iw) + " |") -ForegroundColor Yellow
+            }
+        }
+        Write-Host ("  +" + ("-" * $w) + "+") -ForegroundColor Red
+        Write-Host ""
+    }
+    $script:AcsFailureHandled = $true
+}
+
 function Err($msg) {
     if ($script:AcsHudActive -and $script:AcsHudCurrentStage -ge 0 -and (Get-Command Set-AcsHudStage -ErrorAction SilentlyContinue)) {
         Add-AcsHudLog -Message "ERR: $msg"
         Set-AcsHudStage -Index $script:AcsHudCurrentStage -Status "fail"
         $script:AcsHudActive = $false
     }
-    Write-Host "$script:markErr$msg" -ForegroundColor Red
+    $script:AcsHudErrorLogged = $true
     throw $msg
 }
 
@@ -395,6 +440,7 @@ function Write-DownloadBar {
 }
 
 # --- Download Code & License Key Validation (Zero-Leak Gate) -----------------
+try { # inner Install-ACS failure handler (keeps hud.ps1 functions in scope)
 if (-not $DownloadCode -and -not $LicenseKey) {
     if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
         Write-Host ">> Masukkan 8-karakter Download Code Anda dari https://uikode.com/member" -ForegroundColor Cyan
@@ -406,16 +452,7 @@ if (-not $DownloadCode -and -not $LicenseKey) {
 }
 
 if (-not $DownloadCode -and -not $LicenseKey) {
-    Write-Host ""
-    Write-Host "$script:markErr Download Code diperlukan untuk mengunduh biner resmi ACS Core." -ForegroundColor Red
-    Write-Host ""
-    Write-Host "Panduan Pengambilan Kode:" -ForegroundColor Yellow
-    Write-Host "1. Login ke Member Area: https://uikode.com/member"
-    Write-Host "2. Pada lisensi aktif Anda, klik 'Generate Download Code' (kode 8-karakter, berlaku 15 menit)."
-    Write-Host "3. Jalankan kembali script instalasi berikut di PowerShell:"
-    Write-Host '   $env:ACS_DOWNLOAD_CODE="<KODE_8_KARAKTER>"; irm https://dl.uikode.com/install.ps1 | iex' -ForegroundColor Cyan
-    Write-Host ""
-    throw "Instalasi dibatalkan: Download Code tidak ditemukan."
+    throw "Download Code diperlukan untuk mengunduh biner resmi ACS Core. Login ke https://uikode.com/member/id/download dan klik 'Generate Download Code' (kode 8-karakter, berlaku 15 menit)."
 }
 
 # --- Detect Arch -------------------------------------------------------------
@@ -992,6 +1029,7 @@ try {
 } catch {
     $setupLogFile = Join-Path $env:TEMP "acs-install-setup.log"
 }
+$script:AcsSetupLogFile = $setupLogFile
 
 $licenseActivated = $false
 $setupWarnings = New-Object System.Collections.Generic.List[string]
@@ -1087,18 +1125,19 @@ if ($setupExitCode -eq 0) {
     Set-HudStageSafe -Index 6 -Status "done" -Detail "ready" -Percent 100
     $script:AcsHudActive = $false
 
-    Write-Host ""
-    Write-Host ("-" * 42)
-    Write-Host "  ACS Installed & Configured Successfully!" -ForegroundColor Green
-    Write-Host "  Dashboard: http://localhost:20130" -ForegroundColor Cyan
-    Write-Host ("-" * 42)
-    Write-Host ""
-    $tipLine = "  $script:AcsTip"
-    $padLen = [math]::Max(58, $tipLine.Length + 2)
-    Write-Host ("  +" + ("-" * $padLen) + "+") -ForegroundColor DarkCyan
-    Write-Host ("  |" + $tipLine.PadRight($padLen) + "|") -ForegroundColor Cyan
-    Write-Host ("  +" + ("-" * $padLen) + "+") -ForegroundColor DarkCyan
-    Write-Host ""
+    $summaryLines = @(
+        "Dashboard : http://localhost:20130",
+        "9router   : http://localhost:20128",
+        "Status    : $(if ($acsVersion) { "acs v$acsVersion ready (license active)" } else { "Installed & configured (license active)" })",
+        "Next step : acs doctor --check"
+    )
+    if (Get-Command Show-AcsHudSummary -ErrorAction SilentlyContinue) {
+        Show-AcsHudSummary -Status "success" -Title "SUCCESS" -Lines $summaryLines -LogPath $setupLogFile
+    } else {
+        Write-Host ""
+        Write-Host "  [OK] ACS Installed & Configured Successfully! Dashboard: http://localhost:20130" -ForegroundColor Green
+        Write-Host ""
+    }
 } else {
     try {
         $licOut = & "$targetExe" license status 2>&1 | Out-String
@@ -1107,29 +1146,40 @@ if ($setupExitCode -eq 0) {
     Set-HudStageSafe -Index 6 -Status "fail" -Detail "exit $setupExitCode"
     $script:AcsHudActive = $false
 
-    Write-Host ""
+    $summaryLines = New-Object System.Collections.Generic.List[string]
     if ($licenseActivated) {
-        Write-Host "  ACS binary installed and license is active, but some setup steps reported issues." -ForegroundColor Yellow
-        Write-Host "  Run 'acs doctor --check' to inspect remaining items (log: $setupLogFile)." -ForegroundColor Cyan
+        $summaryLines.Add("ACS binary installed and license is active, but some optional setup steps reported issues.") | Out-Null
+        $summaryLines.Add("Next step : acs doctor --check") | Out-Null
     } else {
-        Warn "ACS binary installed, but some setup steps reported issues (log: $setupLogFile)."
-        Info "To complete setup and activate your license, run:"
-        Write-Host "    acs setup" -ForegroundColor Yellow
-        Write-Host "  or: acs setup --license-key <YOUR_KEY>" -ForegroundColor Yellow
-        Write-Host "  or: acs activate <YOUR_LICENSE_KEY>" -ForegroundColor Yellow
+        $summaryLines.Add("ACS binary installed, but some setup steps reported issues.") | Out-Null
+        $summaryLines.Add("To complete setup and activate your license, run:") | Out-Null
+        $summaryLines.Add("  acs setup") | Out-Null
+        $summaryLines.Add("  or: acs setup --license-key <YOUR_KEY>") | Out-Null
+        $summaryLines.Add("  or: acs activate <YOUR_LICENSE_KEY>") | Out-Null
     }
     if ($setupWarnings.Count -gt 0) {
-        Write-Host "  Recent warnings/errors:" -ForegroundColor DarkYellow
+        $summaryLines.Add("") | Out-Null
+        $summaryLines.Add("Recent warnings/errors:") | Out-Null
         foreach ($w in ($setupWarnings | Select-Object -First 3)) {
-            Write-Host "    - $w" -ForegroundColor DarkGray
+            $summaryLines.Add("  - $w") | Out-Null
         }
     }
     if (-not $hasNodeOrBun) {
-        Write-Host ""
-        Info "Optional prerequisites for full AI stack (install anytime):"
-        Info "  * 9router AI proxy: irm https://bun.sh/install.ps1 | iex"
+        $summaryLines.Add("") | Out-Null
+        $summaryLines.Add("Optional 9router AI proxy: irm https://bun.sh/install.ps1 | iex") | Out-Null
     }
-    Write-Host ""
+    if (Get-Command Show-AcsHudSummary -ErrorAction SilentlyContinue) {
+        Show-AcsHudSummary -Status "partial" -Title "COMPLETE WITH WARNINGS" -Lines @($summaryLines) -LogPath $setupLogFile
+    } else {
+        Write-Host ""
+        Write-Host "  [WARN] Setup incomplete. Log: $setupLogFile" -ForegroundColor Yellow
+        Write-Host ""
+    }
+}
+
+} catch {
+    Show-InstallFailurePanel -Message ([string]$_.Exception.Message)
+    throw
 }
 
 } # end Install-ACS function
@@ -1138,14 +1188,17 @@ if ($setupExitCode -eq 0) {
 try {
     Install-ACS -TargetVersion $Version -LicenseKey $LicenseKey -DownloadCode $DownloadCode -Pack $Pack -Modules $Modules
 } catch {
-    Write-Host ""
-    Write-Host ("-" * 36) -ForegroundColor Red
-    Write-Host "  Installation failed: $_" -ForegroundColor Red
-    Write-Host ("-" * 36) -ForegroundColor Red
-    Write-Host ""
-    Write-Host "  If this persists, contact support or try:" -ForegroundColor Yellow
-    Write-Host "    pwsh -NoProfile -ExecutionPolicy Bypass -File install.ps1" -ForegroundColor Yellow
-    Write-Host ""
+    if (-not $script:AcsFailureHandled) {
+        $errText = ([string]$_.Exception.Message).Trim()
+        if (-not $errText) { $errText = ([string]$_).Trim() }
+        Write-Host ""
+        $w = 64
+        $iw = $w - 2
+        Write-Host ("  +" + "-" + " [FAIL] FAILED " + ("-" * ($w - 16)) + "+") -ForegroundColor Red
+        Write-Host ("  | " + ($errText.Substring(0, [math]::Min($iw, $errText.Length))).PadRight($iw) + " |") -ForegroundColor Red
+        Write-Host ("  +" + ("-" * $w) + "+") -ForegroundColor Red
+        Write-Host ""
+    }
     if ($PSCommandPath) {
         exit 1
     }

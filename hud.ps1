@@ -23,12 +23,70 @@ $script:AcsHudState = $null
 
 function Test-AcsHudAnsi {
     if ($env:NO_COLOR) { return $false }
+    if ($env:ACS_HUD_FORCE_ANSI -eq "1") { return $true }
     try {
         if ([Console]::IsOutputRedirected) { return $false }
     } catch {
         return $false
     }
     return $true
+}
+
+function Test-AcsHudUtf8 {
+    if ($env:ACS_HUD_ASCII -eq "1") { return $false }
+    try {
+        return ([Console]::OutputEncoding.CodePage -eq 65001)
+    } catch {
+        return $false
+    }
+}
+
+function ConvertTo-AcsHudWrappedLines {
+    param(
+        [string]$Text,
+        [int]$MaxWidth = 62
+    )
+    if ($MaxWidth -lt 16) { $MaxWidth = 16 }
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Text -or $Text -eq "") {
+        $out.Add("") | Out-Null
+        return $out
+    }
+    $clean = ([string]$Text -replace "\x1b\[[0-9;?]*[A-Za-z]", "" -replace "`r", "" -replace "`t", "  ")
+    foreach ($para in ($clean -split "`n")) {
+        if ($para.Length -le $MaxWidth) {
+            $out.Add($para) | Out-Null
+            continue
+        }
+        $cur = ""
+        $words = $para -split '\s+' | Where-Object { $_ -ne "" }
+        foreach ($word in $words) {
+            if ($word.Length -gt $MaxWidth) {
+                if ($cur -ne "") {
+                    $out.Add($cur) | Out-Null
+                    $cur = ""
+                }
+                for ($pos = 0; $pos -lt $word.Length; $pos += $MaxWidth) {
+                    $len = [math]::Min($MaxWidth, $word.Length - $pos)
+                    $out.Add($word.Substring($pos, $len)) | Out-Null
+                }
+                continue
+            }
+            if ($cur -eq "") {
+                $cur = $word
+            } elseif (($cur.Length + 1 + $word.Length) -le $MaxWidth) {
+                $cur = "$cur $word"
+            } else {
+                $out.Add($cur) | Out-Null
+                $cur = $word
+            }
+        }
+        if ($cur -ne "") {
+            $out.Add($cur) | Out-Null
+        }
+    }
+    if ($out.Count -eq 0) { $out.Add("") | Out-Null }
+    return $out
 }
 
 function Initialize-AcsHud {
@@ -217,15 +275,21 @@ function Render-AcsHud {
 
     $out.Add("")
     $boxW = [math]::Max(20, [math]::Min(64, $maxLineW - 4))
+    $useUtf8 = Test-AcsHudUtf8
+    if ($useUtf8) {
+        $tl = "┌"; $tr = "┐"; $bl = "└"; $br = "┘"; $bh = "─"; $bv = "│"
+    } else {
+        $tl = "+"; $tr = "+"; $bl = "+"; $br = "+"; $bh = "-"; $bv = "|"
+    }
     $hdr = if ($s.TotalLogs -gt 0) { " LIVE LOG ($($s.TotalLogs)) " } else { " LIVE LOG " }
     $hdr = Limit-AcsHudPlain -Text $hdr -MaxLen ($boxW - 2)
-    $out.Add("  $esc[90m┌─$hdr" + ("─" * [math]::Max(1, $boxW - $hdr.Length - 1)) + "┐$esc[0m")
+    $out.Add("  $esc[90m${tl}${bh}$hdr" + ($bh * [math]::Max(1, $boxW - $hdr.Length - 1)) + "${tr}$esc[0m")
     for ($i = 0; $i -lt $s.LogHeight; $i++) {
         $txt = if ($i -lt $s.Logs.Count) { $s.Logs[$i] } else { "" }
         $txt = Limit-AcsHudPlain -Text $txt -MaxLen ($boxW - 2)
-        $out.Add("  $esc[90m│$esc[0m $esc[1;37m" + $txt.PadRight($boxW - 2) + "$esc[0m $esc[90m│$esc[0m")
+        $out.Add("  $esc[90m${bv}$esc[0m $esc[1;37m" + $txt.PadRight($boxW - 2) + "$esc[0m $esc[90m${bv}$esc[0m")
     }
-    $out.Add("  $esc[90m└" + ("─" * $boxW) + "┘$esc[0m")
+    $out.Add("  $esc[90m${bl}" + ($bh * $boxW) + "${br}$esc[0m")
     $out.Add("")
     $tipDisp = Limit-AcsHudPlain -Text $s.Tip -MaxLen ([math]::Max(16, $maxLineW - 2))
     $out.Add("  $esc[36m$tipDisp$esc[0m")
@@ -234,6 +298,97 @@ function Render-AcsHud {
         Write-Host "$l$esc[K"
     }
     $s.LastLines = $out.Count
+}
+
+function Show-AcsHudSummary {
+    param(
+        [ValidateSet("success", "partial", "error")]
+        [string]$Status = "success",
+        [string]$Title = "",
+        [string[]]$Lines = @(),
+        [string]$ErrorMessage = "",
+        [string]$LogPath = "",
+        [string]$Hint = ""
+    )
+    $useAnsi = Test-AcsHudAnsi
+    $useUtf8 = Test-AcsHudUtf8
+    $esc = [char]27
+    $termW = Get-AcsHudWidth
+    $maxLineW = [math]::Max(39, $termW - 1)
+    $boxW = [math]::Max(20, [math]::Min(64, $maxLineW - 4))
+    $innerW = $boxW - 2
+
+    if ($useUtf8) {
+        $tl = "┌"; $tr = "┐"; $bl = "└"; $br = "┘"; $bh = "─"; $bv = "│"
+    } else {
+        $tl = "+"; $tr = "+"; $bl = "+"; $br = "+"; $bh = "-"; $bv = "|"
+    }
+
+    if (-not $Title) {
+        $Title = switch ($Status) {
+            "success" { "SUCCESS" }
+            "partial" { "COMPLETE WITH WARNINGS" }
+            "error"   { "FAILED" }
+        }
+    }
+    $tag = switch ($Status) {
+        "success" { if ($useAnsi -and $useUtf8) { "✓" } else { "[OK]" } }
+        "partial" { if ($useAnsi -and $useUtf8) { "▲" } else { "[WARN]" } }
+        "error"   { if ($useAnsi -and $useUtf8) { "✗" } else { "[FAIL]" } }
+    }
+    $hdr = " $tag $Title "
+    $hdr = Limit-AcsHudPlain -Text $hdr -MaxLen ($boxW - 2)
+    $ruleLen = [math]::Max(1, $boxW - $hdr.Length - 1)
+
+    $colorCode = switch ($Status) {
+        "success" { "32" }
+        "partial" { "33" }
+        "error"   { "31" }
+    }
+
+    $allRows = New-Object System.Collections.Generic.List[string]
+    if ($ErrorMessage) {
+        foreach ($w in (ConvertTo-AcsHudWrappedLines -Text $ErrorMessage -MaxWidth $innerW)) {
+            $allRows.Add($w) | Out-Null
+        }
+    }
+    foreach ($ln in $Lines) {
+        foreach ($w in (ConvertTo-AcsHudWrappedLines -Text ([string]$ln) -MaxWidth $innerW)) {
+            $allRows.Add($w) | Out-Null
+        }
+    }
+    if ($Hint) {
+        $allRows.Add("") | Out-Null
+        foreach ($w in (ConvertTo-AcsHudWrappedLines -Text $Hint -MaxWidth $innerW)) {
+            $allRows.Add($w) | Out-Null
+        }
+    }
+    if ($LogPath) {
+        foreach ($w in (ConvertTo-AcsHudWrappedLines -Text "Log: $LogPath" -MaxWidth $innerW)) {
+            $allRows.Add($w) | Out-Null
+        }
+    }
+    if ($allRows.Count -eq 0) {
+        $allRows.Add("") | Out-Null
+    }
+
+    Write-Host ""
+    if ($useAnsi) {
+        Write-Host ("  $esc[${colorCode}m${tl}${bh}$esc[1m$hdr$esc[0m$esc[${colorCode}m" + ($bh * $ruleLen) + "${tr}$esc[0m")
+        foreach ($row in $allRows) {
+            $padded = $row.PadRight($innerW)
+            Write-Host "  $esc[${colorCode}m${bv}$esc[0m $esc[1;37m$padded$esc[0m $esc[${colorCode}m${bv}$esc[0m"
+        }
+        Write-Host ("  $esc[${colorCode}m${bl}" + ($bh * $boxW) + "${br}$esc[0m")
+    } else {
+        Write-Host ("  ${tl}${bh}$hdr" + ($bh * $ruleLen) + "${tr}")
+        foreach ($row in $allRows) {
+            $padded = $row.PadRight($innerW)
+            Write-Host "  ${bv} $padded ${bv}"
+        }
+        Write-Host ("  ${bl}" + ($bh * $boxW) + "${br}")
+    }
+    Write-Host ""
 }
 
 function Invoke-AcsCacheCleanup {

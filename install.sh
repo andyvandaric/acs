@@ -87,12 +87,27 @@ warn() {
   fi
 }
 err() {
+  local msg="$*"
   if (( ACS_HUD_ACTIVE == 1 && ACS_HUD_CURRENT_STAGE >= 0 )) && declare -f acs_hud_stage >/dev/null 2>&1; then
-    acs_hud_log "ERR: $*"
+    acs_hud_log "ERR: $msg"
     acs_hud_stage "$ACS_HUD_CURRENT_STAGE" "fail"
     ACS_HUD_ACTIVE=0
   fi
-  echo "❌ $*" >&2
+  local -a summary_lines=("$msg" "")
+  if printf '%s' "$msg" | grep -iqE 'code tidak valid|kode tidak valid|403|download code'; then
+    summary_lines+=("Hint: Generate a fresh Download Code at https://uikode.com/member/id/download")
+  fi
+  summary_lines+=("Retry: ACS_DOWNLOAD_CODE=<CODE> curl -fsSL https://dl.uikode.com/install.sh | bash")
+  if [[ -n "${SETUP_LOG_FILE:-}" && -f "${SETUP_LOG_FILE}" ]]; then
+    summary_lines+=("Log: ${SETUP_LOG_FILE}")
+  fi
+  if declare -f acs_hud_summary >/dev/null 2>&1; then
+    acs_hud_summary "error" "FAILED" "${summary_lines[@]}"
+  else
+    printf '\n  +- [FAIL] FAILED -----------------------------------------------+\n' >&2
+    printf '  | %-62s |\n' "${msg:0:62}" >&2
+    printf '  +----------------------------------------------------------------+\n\n' >&2
+  fi
   exit 1
 }
 
@@ -928,20 +943,26 @@ if (( SETUP_EXIT == 0 )); then
   hud_stage 6 "done" "ready" 100
   ACS_HUD_ACTIVE=0
 
+  local_ver="$("${INSTALL_DIR}/acs" version 2>/dev/null | sed -E 's/^(acs|acs-cli)[[:space:]]*//' || echo "$VERSION")"
+  if [[ -z "$local_ver" ]]; then local_ver="$VERSION"; fi
+  SUMMARY_LINES=(
+    "Dashboard : http://localhost:20130"
+    "9router   : http://localhost:20128"
+    "Status    : acs v${local_ver} ready (license active)"
+    "Next step : acs doctor --check"
+    "Log: ${SETUP_LOG_FILE}"
+  )
   if ! command -v acs >/dev/null 2>&1; then
-    echo ""
-    warn "Shell needs to reload PATH. Run one of:"
-    echo "    source ~/.profile"
-    echo "    source ~/.bashrc"
-    echo "    # or just open a new terminal"
+    SUMMARY_LINES+=("" "Reload PATH: source ~/.profile (or open a new terminal)")
   fi
-
-  echo ""
-  echo "──────────────────────────────────────────"
-  printf "  ${GREEN}ACS Installed & Configured Successfully!${NC}\n"
-  printf "  ${CYAN}Dashboard: http://localhost:20130${NC}\n"
-  echo "──────────────────────────────────────────"
-  echo ""
+  if declare -f acs_hud_summary >/dev/null 2>&1; then
+    acs_hud_summary "success" "SUCCESS" "${SUMMARY_LINES[@]}"
+  else
+    echo ""
+    printf "  ${GREEN}ACS Installed & Configured Successfully!${NC}\n"
+    printf "  ${CYAN}Dashboard: http://localhost:20130${NC}\n"
+    echo ""
+  fi
 else
   LIC_OUT="$("${INSTALL_DIR}/acs" license status 2>&1 || true)"
   if printf '%s' "$LIC_OUT" | grep -q 'VALID' && ! printf '%s' "$LIC_OUT" | grep -q 'INVALID'; then
@@ -950,21 +971,28 @@ else
   hud_stage 6 "fail" "exit ${SETUP_EXIT}" -1
   ACS_HUD_ACTIVE=0
 
-  echo ""
+  SUMMARY_LINES=()
   if (( LICENSE_ACTIVATED == 1 )); then
-    printf "  ${YELLOW}ACS binary installed and license is active, but some setup steps reported issues.${NC}\n"
-    printf "  ${CYAN}Run 'acs doctor --check' to inspect remaining items (log: %s).${NC}\n" "$SETUP_LOG_FILE"
+    SUMMARY_LINES+=(
+      "ACS binary installed and license is active, but some optional setup steps reported issues."
+      "Next step : acs doctor --check"
+    )
   else
-    warn "ACS binary installed, but stack setup was not completed (log: ${SETUP_LOG_FILE})."
-    info "To complete setup and activate your license, run:"
-    printf "    ${YELLOW}acs setup${NC}\n"
-    printf "  or: ${YELLOW}acs setup --license-key <YOUR_KEY>${NC}\n"
-    printf "  or: ${YELLOW}acs activate <YOUR_LICENSE_KEY>${NC}\n"
+    SUMMARY_LINES+=(
+      "ACS binary installed, but stack setup was not completed."
+      "To complete setup and activate your license, run:"
+      "  acs setup"
+      "  or: acs setup --license-key <YOUR_KEY>"
+      "  or: acs activate <YOUR_LICENSE_KEY>"
+    )
   fi
   if [ "$HAS_NODE_OR_BUN" = "false" ]; then
-    echo ""
-    info "Optional prerequisites for full AI stack (install anytime):"
-    info "  • 9router AI proxy: curl -fsSL https://bun.sh/install | bash"
+    SUMMARY_LINES+=("" "Optional 9router AI proxy: curl -fsSL https://bun.sh/install | bash")
   fi
-  echo ""
+  SUMMARY_LINES+=("Log: ${SETUP_LOG_FILE}")
+  if declare -f acs_hud_summary >/dev/null 2>&1; then
+    acs_hud_summary "partial" "COMPLETE WITH WARNINGS" "${SUMMARY_LINES[@]}"
+  else
+    printf "\n  [WARN] Setup incomplete. Log: %s\n\n" "$SETUP_LOG_FILE"
+  fi
 fi
