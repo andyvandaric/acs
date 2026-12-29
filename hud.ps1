@@ -139,7 +139,7 @@ function Render-AcsHud {
         $eta = [math]::Max(1, [math]::Round(($elapsed * (100 - $pct)) / $pct))
         "~${eta}s"
     } elseif ($pct -ge 100) { "0s" } else { "--" }
-    $out.Add("  $esc[36m[$bar]$esc[0m  {0,3}%  •  Elapsed: {1:N1}s  •  ETA: $etaStr" -f $pct, $elapsed)
+    $out.Add(("  $esc[36m[$bar]$esc[0m  {0,3}%  •  Elapsed: {1:N1}s  •  ETA: $etaStr" -f $pct, $elapsed))
     $out.Add("")
 
     $spin = $script:AcsHudSpinner[$s.SpinnerIdx]
