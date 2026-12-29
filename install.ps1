@@ -794,8 +794,12 @@ Move-Item -LiteralPath "$TMP_PART" -Destination "$TMP_FILE" -Force
 Info "Verifying SHA-256 integrity (acs --parse-install-manifest + --verify-install)..."
 $parsedManifest = $null
 try {
-    $parsedJson = & "$TMP_FILE" --parse-install-manifest "$MANIFEST_FILE"
-    if ($LASTEXITCODE -ne 0) { throw "parse exit $LASTEXITCODE" }
+    $parsedJson = & "$TMP_FILE" --parse-install-manifest "$MANIFEST_FILE" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $parseErrText = ($parsedJson | Out-String).Trim()
+        if ($parseErrText) { Warn "Manifest parse output: $parseErrText" }
+        throw "parse exit $LASTEXITCODE"
+    }
     $parsedManifest = ($parsedJson -join "`n") | ConvertFrom-Json
 } catch {
     Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
@@ -811,8 +815,15 @@ if ($VERSION) {
     Ok "Latest version: v$VERSION"
     Set-HudStageSafe -Index 1 -Status "done" -Title "Fetch release manifest (v$VERSION)"
 }
-& "$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE"
-if ($LASTEXITCODE -ne 0) {
+$verifyOut = & "$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE" 2>&1
+$verifyExit = $LASTEXITCODE
+if ($verifyOut) {
+    foreach ($vline in $verifyOut) {
+        $vstr = ([string]$vline).Trim()
+        if ($vstr) { Info $vstr }
+    }
+}
+if ($verifyExit -ne 0) {
     Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "SHA-256 verification failed (see VERIFY_* error above). Installation aborted before install."
 }
@@ -952,14 +963,10 @@ if ($hasHeadroom) {
 if ($LicenseKey) {
     Info "License key ready for auto-activation during setup"
 }
-Set-HudStageSafe -Index 5 -Status "done" -Percent 92
+Set-HudStageSafe -Index 5 -Status "done" -Percent 85
 
 # --- Stage 6: Configure Stack with License Verification ----------------------
-Set-HudStageSafe -Index 6 -Status "active" -Percent 95
-# Disable live ANSI redraw before launching interactive/streaming `acs setup`
-# so its output never fights HUD cursor-up positioning.
-$script:AcsHudActive = $false
-Write-Host ""
+Set-HudStageSafe -Index 6 -Status "active" -Percent 86
 if ($resolvedModules) {
     Info "Configuring ACS agentic stack (pack: $resolvedPack, modules: $resolvedModules)..."
 } elseif ($resolvedPack) {
@@ -976,15 +983,69 @@ if ($resolvedModules) {
     $setupArgs += "--modules", $resolvedModules
 }
 
+$setupLogDir = Join-Path $userProfile ".acs\logs"
+$setupLogFile = Join-Path $setupLogDir "install-setup.log"
+try {
+    if (-not (Test-Path -LiteralPath $setupLogDir)) {
+        New-Item -ItemType Directory -Path $setupLogDir -Force | Out-Null
+    }
+} catch {
+    $setupLogFile = Join-Path $env:TEMP "acs-install-setup.log"
+}
+
+$licenseActivated = $false
+$setupWarnings = New-Object System.Collections.Generic.List[string]
 $setupExitCode = 1
 $priorLicenseEnv = $env:ACS_LICENSE_KEY
+$logWriter = $null
 try {
     if ($LicenseKey) { $env:ACS_LICENSE_KEY = $LicenseKey }
-    & "$targetExe" setup @setupArgs
+    try {
+        $logWriter = New-Object System.IO.StreamWriter($setupLogFile, $false, (New-Object System.Text.UTF8Encoding($false)))
+        $logWriter.AutoFlush = $true
+    } catch {
+        $logWriter = $null
+    }
+
+    & "$targetExe" setup @setupArgs 2>&1 | ForEach-Object {
+        $rawChunk = [string]$_
+        if ($logWriter) { $logWriter.WriteLine($rawChunk) }
+        $segments = $rawChunk -split "[\r\n]+"
+        foreach ($seg in $segments) {
+            $cleanLine = ($seg -replace "\x1b\[[0-9;?]*[A-Za-z]", "").Trim()
+            if (-not $cleanLine) { continue }
+            if ($cleanLine -match '\[(\d+)/(\d+)\]\s+(\S+)') {
+                $curStep = [int]$Matches[1]
+                $totStep = [int]$Matches[2]
+                $stepName = $Matches[3]
+                if ($totStep -gt 0) {
+                    $stepPct = [math]::Min(99, 86 + [math]::Floor(($curStep / $totStep) * 13))
+                    Set-HudStageSafe -Index 6 -Status "active" -Detail "$curStep/$totStep $stepName" -Percent $stepPct
+                }
+            }
+            if ($cleanLine -match '(?i)license.*(active|activated|valid)' -and $cleanLine -notmatch '(?i)invalid|not active|not valid') {
+                $licenseActivated = $true
+            }
+            if ($cleanLine -match '(?i)(^WARN\b|\[WARN\]|error:|failed)') {
+                if ($setupWarnings.Count -lt 5) { $setupWarnings.Add($cleanLine) | Out-Null }
+            }
+            if ($script:AcsHudActive -and (Get-Command Add-AcsHudLog -ErrorAction SilentlyContinue)) {
+                Add-AcsHudLog -Message $cleanLine -Render
+            } else {
+                Write-Host "  $cleanLine"
+            }
+        }
+    }
     $setupExitCode = $LASTEXITCODE
 } catch {
     $setupExitCode = 1
+    $errLine = "Setup error: $($_.Exception.Message)"
+    if ($logWriter) { $logWriter.WriteLine($errLine) }
+    if ($script:AcsHudActive -and (Get-Command Add-AcsHudLog -ErrorAction SilentlyContinue)) {
+        Add-AcsHudLog -Message $errLine -Render
+    }
 } finally {
+    if ($logWriter) { $logWriter.Dispose() }
     if ($null -eq $priorLicenseEnv) {
         Remove-Item Env:ACS_LICENSE_KEY -ErrorAction SilentlyContinue
     } else {
@@ -995,7 +1056,6 @@ try {
 
 if ($setupExitCode -eq 0) {
     # --- Register as persistent service only after setup succeeds -----------
-    Write-Host ""
     Info "Registering as persistent service..."
     try {
         $svcOutput = & $targetExe service install --force 2>&1
@@ -1017,7 +1077,6 @@ if ($setupExitCode -eq 0) {
     } catch { }
 
     # --- Verify & Status -----------------------------------------------------
-    Write-Host ""
     $acsVersion = & "$targetExe" version 2>$null
     if ($acsVersion) {
         $acsVersion = $acsVersion -replace '^(acs|acs-cli)\s*', ''
@@ -1025,6 +1084,8 @@ if ($setupExitCode -eq 0) {
     } else {
         Ok "Installed successfully!"
     }
+    Set-HudStageSafe -Index 6 -Status "done" -Detail "ready" -Percent 100
+    $script:AcsHudActive = $false
 
     Write-Host ""
     Write-Host ("-" * 42)
@@ -1039,21 +1100,29 @@ if ($setupExitCode -eq 0) {
     Write-Host ("  +" + ("-" * $padLen) + "+") -ForegroundColor DarkCyan
     Write-Host ""
 } else {
-    Write-Host ""
-    Warn "ACS binary installed, but some setup steps reported issues."
-    $licAlreadyValid = $false
     try {
-        $licOut = & $binPath license status 2>&1 | Out-String
-        if ($licOut -match 'VALID' -and $licOut -notmatch 'INVALID') { $licAlreadyValid = $true }
+        $licOut = & "$targetExe" license status 2>&1 | Out-String
+        if ($licOut -match 'VALID' -and $licOut -notmatch 'INVALID') { $licenseActivated = $true }
     } catch {}
-    if ($licAlreadyValid) {
-        Ok "License is already active — no re-activation required."
-        Info "Run 'acs doctor --check' to inspect remaining items, or re-run 'acs setup'."
+    Set-HudStageSafe -Index 6 -Status "fail" -Detail "exit $setupExitCode"
+    $script:AcsHudActive = $false
+
+    Write-Host ""
+    if ($licenseActivated) {
+        Write-Host "  ACS binary installed and license is active, but some setup steps reported issues." -ForegroundColor Yellow
+        Write-Host "  Run 'acs doctor --check' to inspect remaining items (log: $setupLogFile)." -ForegroundColor Cyan
     } else {
+        Warn "ACS binary installed, but some setup steps reported issues (log: $setupLogFile)."
         Info "To complete setup and activate your license, run:"
         Write-Host "    acs setup" -ForegroundColor Yellow
         Write-Host "  or: acs setup --license-key <YOUR_KEY>" -ForegroundColor Yellow
         Write-Host "  or: acs activate <YOUR_LICENSE_KEY>" -ForegroundColor Yellow
+    }
+    if ($setupWarnings.Count -gt 0) {
+        Write-Host "  Recent warnings/errors:" -ForegroundColor DarkYellow
+        foreach ($w in ($setupWarnings | Select-Object -First 3)) {
+            Write-Host "    - $w" -ForegroundColor DarkGray
+        }
     }
     if (-not $hasNodeOrBun) {
         Write-Host ""

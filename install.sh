@@ -620,8 +620,18 @@ if [[ -n "$VERSION" ]]; then
   ok "Latest version: v${VERSION}"
   hud_stage 1 "done" "" -1 "Fetch release manifest (v${VERSION})"
 fi
-if ! "$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE"; then
+VERIFY_OUT="$("$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE" 2>&1)" || {
+  if [[ -n "$VERIFY_OUT" ]]; then
+    while IFS= read -r vline; do
+      [[ -n "$vline" ]] && info "$vline"
+    done <<< "$VERIFY_OUT"
+  fi
   err "SHA-256 verification failed (see VERIFY_* error above). Installation aborted before install."
+}
+if [[ -n "$VERIFY_OUT" ]]; then
+  while IFS= read -r vline; do
+    [[ -n "$vline" ]] && info "$vline"
+  done <<< "$VERIFY_OUT"
 fi
 ok "SHA-256 verified"
 
@@ -797,7 +807,6 @@ fi
 # Probe verdicts here are advisory: they never persist auto_start=false.
 # stack-config.json is written once, after setup, from the post-setup
 # re-probe (phase 07 single-writer rule); this script never writes it.
-echo ""
 info "Checking environment and prerequisites..."
 
 HAS_NODE_OR_BUN=false
@@ -836,14 +845,10 @@ fi
 if [[ -n "${LICENSE_KEY:-}" ]]; then
   info "License key ready for auto-activation during setup"
 fi
-hud_stage 5 "done" "" 92
+hud_stage 5 "done" "" 85
 
 # ─── Stage 6: Configure Stack with License Verification ──────────────────────
-hud_stage 6 "active" "" 95
-# Disable live ANSI redraw before launching interactive/streaming `acs setup`
-# so its output never fights HUD cursor-up positioning.
-ACS_HUD_ACTIVE=0
-echo ""
+hud_stage 6 "active" "" 86
 if [[ -n "${RESOLVED_MODULES:-}" ]]; then
   info "Configuring ACS agentic stack (pack: ${RESOLVED_PACK:-full}, modules: ${RESOLVED_MODULES})..."
 elif [[ -n "${RESOLVED_PACK:-}" ]]; then
@@ -860,11 +865,45 @@ if [[ -n "${RESOLVED_MODULES:-}" ]]; then
   SETUP_ARGS+=("--modules" "$RESOLVED_MODULES")
 fi
 
-if ACS_LICENSE_KEY="${LICENSE_KEY:-}" "${INSTALL_DIR}/acs" setup "${SETUP_ARGS[@]}"; then
-  LICENSE_KEY=""
-  unset ACS_LICENSE_KEY
+SETUP_LOG_DIR="${HOME}/.acs/logs"
+SETUP_LOG_FILE="${SETUP_LOG_DIR}/install-setup.log"
+if ! mkdir -p "$SETUP_LOG_DIR" 2>/dev/null; then
+  SETUP_LOG_FILE="/tmp/acs-install-setup.log"
+fi
+: > "$SETUP_LOG_FILE" 2>/dev/null || true
+
+LICENSE_ACTIVATED=0
+SETUP_EXIT=0
+set +e
+ACS_LICENSE_KEY="${LICENSE_KEY:-}" "${INSTALL_DIR}/acs" setup "${SETUP_ARGS[@]}" 2>&1 | tee -a "$SETUP_LOG_FILE" | while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+  raw_line="${raw_line//$'\r'/$'\n'}"
+  while IFS= read -r seg; do
+    clean_line="$(printf '%s' "$seg" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+    [[ -z "$clean_line" ]] && continue
+    if [[ "$clean_line" =~ \[([0-9]+)/([0-9]+)\][[:space:]]+([^[:space:]]+) ]]; then
+      cur_step="${BASH_REMATCH[1]}"
+      tot_step="${BASH_REMATCH[2]}"
+      step_name="${BASH_REMATCH[3]}"
+      if (( tot_step > 0 )); then
+        step_pct=$(( 86 + (cur_step * 13) / tot_step ))
+        (( step_pct > 99 )) && step_pct=99
+        hud_stage 6 "active" "${cur_step}/${tot_step} ${step_name}" "$step_pct"
+      fi
+    fi
+    if (( ACS_HUD_ACTIVE == 1 )) && declare -f acs_hud_log >/dev/null 2>&1; then
+      acs_hud_log "$clean_line" render
+    else
+      printf '  %s\n' "$clean_line"
+    fi
+  done <<< "$raw_line"
+done
+SETUP_EXIT="${PIPESTATUS[0]:-1}"
+set -e
+LICENSE_KEY=""
+unset ACS_LICENSE_KEY
+
+if (( SETUP_EXIT == 0 )); then
   # ─── Register as persistent service only after setup succeeds ────────────
-  echo ""
   if [ "$HAS_SYSTEMCTL" = "true" ]; then
     info "Registering as persistent service..."
     if "${INSTALL_DIR}/acs" service install --force 2>/dev/null; then
@@ -881,11 +920,15 @@ if ACS_LICENSE_KEY="${LICENSE_KEY:-}" "${INSTALL_DIR}/acs" setup "${SETUP_ARGS[@
   ok "ACS background services started"
 
   # ─── Verify & Status ─────────────────────────────────────────────────────
-  echo ""
   if command -v acs >/dev/null 2>&1; then
     ok "acs v$("${INSTALL_DIR}/acs" version 2>/dev/null | sed -E 's/^(acs|acs-cli)[[:space:]]*//' || echo "$VERSION") ready!"
   else
     ok "acs v${VERSION} installed to ${INSTALL_DIR}/acs"
+  fi
+  hud_stage 6 "done" "ready" 100
+  ACS_HUD_ACTIVE=0
+
+  if ! command -v acs >/dev/null 2>&1; then
     echo ""
     warn "Shell needs to reload PATH. Run one of:"
     echo "    source ~/.profile"
@@ -900,12 +943,24 @@ if ACS_LICENSE_KEY="${LICENSE_KEY:-}" "${INSTALL_DIR}/acs" setup "${SETUP_ARGS[@
   echo "──────────────────────────────────────────"
   echo ""
 else
+  LIC_OUT="$("${INSTALL_DIR}/acs" license status 2>&1 || true)"
+  if printf '%s' "$LIC_OUT" | grep -q 'VALID' && ! printf '%s' "$LIC_OUT" | grep -q 'INVALID'; then
+    LICENSE_ACTIVATED=1
+  fi
+  hud_stage 6 "fail" "exit ${SETUP_EXIT}" -1
+  ACS_HUD_ACTIVE=0
+
   echo ""
-  warn "ACS binary installed, but stack setup was not completed."
-  info "To complete setup and activate your license, run:"
-  printf "    ${YELLOW}acs setup${NC}\n"
-  printf "  or: ${YELLOW}acs setup --license-key <YOUR_KEY>${NC}\n"
-  printf "  or: ${YELLOW}acs activate <YOUR_LICENSE_KEY>${NC}\n"
+  if (( LICENSE_ACTIVATED == 1 )); then
+    printf "  ${YELLOW}ACS binary installed and license is active, but some setup steps reported issues.${NC}\n"
+    printf "  ${CYAN}Run 'acs doctor --check' to inspect remaining items (log: %s).${NC}\n" "$SETUP_LOG_FILE"
+  else
+    warn "ACS binary installed, but stack setup was not completed (log: ${SETUP_LOG_FILE})."
+    info "To complete setup and activate your license, run:"
+    printf "    ${YELLOW}acs setup${NC}\n"
+    printf "  or: ${YELLOW}acs setup --license-key <YOUR_KEY>${NC}\n"
+    printf "  or: ${YELLOW}acs activate <YOUR_LICENSE_KEY>${NC}\n"
+  fi
   if [ "$HAS_NODE_OR_BUN" = "false" ]; then
     echo ""
     info "Optional prerequisites for full AI stack (install anytime):"

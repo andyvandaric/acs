@@ -77,13 +77,39 @@ function Initialize-AcsHud {
     }
 }
 
+function Get-AcsHudWidth {
+    $w = 80
+    try {
+        $cw = [Console]::WindowWidth
+        if ($cw -gt 0) { $w = $cw }
+    } catch {}
+    return [math]::Max(40, $w)
+}
+
+function Limit-AcsHudPlain {
+    param(
+        [string]$Text,
+        [int]$MaxLen
+    )
+    if ($MaxLen -le 0) { return "" }
+    if ($null -eq $Text) { return "" }
+    if ($Text.Length -le $MaxLen) { return $Text }
+    if ($MaxLen -le 3) { return $Text.Substring(0, $MaxLen) }
+    return $Text.Substring(0, $MaxLen - 3) + "..."
+}
+
+function Format-AcsHudSec {
+    param([double]$Seconds)
+    return $Seconds.ToString("F1", [System.Globalization.CultureInfo]::InvariantCulture) + "s"
+}
+
 function Add-AcsHudLog {
     param(
         [string]$Message,
         [switch]$Render
     )
     if ($null -eq $script:AcsHudState) { return }
-    $clean = ([string]$Message -replace "\x1b\[[0-9;?]*[A-Za-z]", "").Trim()
+    $clean = ([string]$Message -replace "\x1b\[[0-9;?]*[A-Za-z]", "" -replace "[\r\n]+", " ").Trim()
     if (-not $clean) { return }
     $script:AcsHudState.TotalLogs++
     $script:AcsHudState.Logs.Add($clean) | Out-Null
@@ -119,7 +145,7 @@ function Set-AcsHudStage {
     }
     if (($Status -eq "done" -or $Status -eq "fail") -and $null -ne $st.StartAt) {
         $sec = ($now - $st.StartAt).TotalSeconds
-        $st.Duration = "{0:N1}s" -f $sec
+        $st.Duration = Format-AcsHudSec -Seconds $sec
     }
     $st.Status = $Status
     if ($Detail -ne "") { $st.Detail = $Detail }
@@ -141,49 +167,68 @@ function Render-AcsHud {
     $s = $script:AcsHudState
     $esc = [char]27
     if ($s.LastLines -gt 0) {
-        Write-Host -NoNewline "$esc[$($s.LastLines)A"
+        Write-Host -NoNewline "$esc[$($s.LastLines)A`r$esc[J"
     }
+    $termW = Get-AcsHudWidth
+    $maxLineW = [math]::Max(39, $termW - 1)
     $out = New-Object System.Collections.Generic.List[string]
     $elapsed = ([datetime]::UtcNow - $s.StartedAt).TotalSeconds
+    $elapsedStr = Format-AcsHudSec -Seconds $elapsed
     $pct = $s.Percent
-    $barW = 25
+    $barW = [math]::Max(10, [math]::Min(25, $maxLineW - 44))
     $filled = [math]::Min($barW, [math]::Floor(($pct * $barW) / 100.0))
-    $bar = ("█" * $filled) + ("░" * ($barW - $filled))
+    $filledStr = "█" * $filled
+    $emptyStr = "░" * ($barW - $filled)
     $etaStr = if ($pct -gt 2 -and $pct -lt 100) {
         $eta = [math]::Max(1, [math]::Round(($elapsed * (100 - $pct)) / $pct))
         "~${eta}s"
     } elseif ($pct -ge 100) { "0s" } else { "--" }
-    $out.Add(("  $esc[36m[$bar]$esc[0m  $esc[1;37m{0,3}%$esc[0m  $esc[90m•$esc[0m  Elapsed: {1:N1}s  $esc[90m•$esc[0m  ETA: $etaStr" -f $pct, $elapsed))
+    $pctPad = $pct.ToString([System.Globalization.CultureInfo]::InvariantCulture).PadLeft(3)
+    $out.Add("  $esc[36m[$filledStr$esc[90m$emptyStr$esc[36m]$esc[0m  $esc[1;37m$pctPad%$esc[0m  $esc[90m•$esc[0m  Elapsed: $elapsedStr  $esc[90m•$esc[0m  ETA: $etaStr")
     $out.Add("")
 
     $spin = $script:AcsHudSpinner[$s.SpinnerIdx]
-    $titleCol = 50
+    $titleCol = [math]::Max(20, [math]::Min(50, $maxLineW - 12))
     foreach ($st in $s.Stages) {
-        $titlePad = if ($st.Title.Length -gt $titleCol) { $st.Title.Substring(0, $titleCol - 3) + "..." } else { $st.Title.PadRight($titleCol) }
+        $titlePad = (Limit-AcsHudPlain -Text $st.Title -MaxLen $titleCol).PadRight($titleCol)
         $line = switch ($st.Status) {
             "done"   { "  $esc[32m✓$esc[0m $titlePad $esc[90m$($st.Duration)$esc[0m" }
             "fail"   { "  $esc[31m✗$esc[0m $titlePad $esc[31m$($st.Duration)$esc[0m" }
             "active" {
-                $d = if ($st.Detail) { " $esc[90m($($st.Detail))$esc[0m" } else { "" }
-                "  $esc[33m$spin$esc[0m $esc[1;37m$($st.Title)$esc[0m$d"
+                $availTitle = [math]::Max(12, $maxLineW - 6)
+                $activeTitle = Limit-AcsHudPlain -Text $st.Title -MaxLen $availTitle
+                $d = ""
+                if ($st.Detail) {
+                    $availDet = $maxLineW - (4 + $activeTitle.Length + 3)
+                    if ($availDet -gt 4) {
+                        $detTrim = Limit-AcsHudPlain -Text $st.Detail -MaxLen $availDet
+                        $d = " $esc[90m($detTrim)$esc[0m"
+                    }
+                }
+                "  $esc[33m$spin$esc[0m $esc[1;37m$activeTitle$esc[0m$d"
             }
-            default  { "  $esc[90mo $($st.Title)$esc[0m" }
+            default  {
+                $pendTitle = Limit-AcsHudPlain -Text $st.Title -MaxLen ([math]::Max(12, $maxLineW - 4))
+                "  $esc[90mo $pendTitle$esc[0m"
+            }
         }
         $out.Add($line)
     }
 
     $out.Add("")
-    $boxW = 64
+    $boxW = [math]::Max(20, [math]::Min(64, $maxLineW - 4))
     $hdr = if ($s.TotalLogs -gt 0) { " LIVE LOG ($($s.TotalLogs)) " } else { " LIVE LOG " }
+    $hdr = Limit-AcsHudPlain -Text $hdr -MaxLen ($boxW - 2)
     $out.Add("  $esc[90m┌─$hdr" + ("─" * [math]::Max(1, $boxW - $hdr.Length - 1)) + "┐$esc[0m")
     for ($i = 0; $i -lt $s.LogHeight; $i++) {
         $txt = if ($i -lt $s.Logs.Count) { $s.Logs[$i] } else { "" }
-        if ($txt.Length -gt ($boxW - 2)) { $txt = $txt.Substring(0, $boxW - 5) + "..." }
+        $txt = Limit-AcsHudPlain -Text $txt -MaxLen ($boxW - 2)
         $out.Add("  $esc[90m│$esc[0m $esc[1;37m" + $txt.PadRight($boxW - 2) + "$esc[0m $esc[90m│$esc[0m")
     }
     $out.Add("  $esc[90m└" + ("─" * $boxW) + "┘$esc[0m")
     $out.Add("")
-    $out.Add("  $esc[36m$($s.Tip)$esc[0m")
+    $tipDisp = Limit-AcsHudPlain -Text $s.Tip -MaxLen ([math]::Max(16, $maxLineW - 2))
+    $out.Add("  $esc[36m$tipDisp$esc[0m")
 
     foreach ($l in $out) {
         Write-Host "$l$esc[K"

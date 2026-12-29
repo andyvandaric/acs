@@ -31,6 +31,30 @@ _acs_hud_repeat() {
   printf '%s' "$out"
 }
 
+_acs_hud_width() {
+  local w="${COLUMNS:-}"
+  if [[ -z "$w" ]] || ! [[ "$w" =~ ^[0-9]+$ ]] || (( w <= 0 )); then
+    w="$(tput cols 2>/dev/null || echo 80)"
+  fi
+  if ! [[ "$w" =~ ^[0-9]+$ ]] || (( w < 40 )); then
+    w=80
+  fi
+  printf '%s' "$w"
+}
+
+_acs_hud_trunc() {
+  local txt="$1" max_len="$2"
+  if (( max_len <= 0 )); then
+    printf '%s' ""
+  elif (( ${#txt} <= max_len )); then
+    printf '%s' "$txt"
+  elif (( max_len <= 3 )); then
+    printf '%s' "${txt:0:$max_len}"
+  else
+    printf '%s...' "${txt:0:$((max_len - 3))}"
+  fi
+}
+
 acs_hud_init() {
   ACS_HUD_LOG_HEIGHT="${ACS_HUD_LOG_HEIGHT:-6}"
   ACS_HUD_TITLES=("$@")
@@ -72,7 +96,7 @@ acs_hud_init() {
 
 acs_hud_log() {
   local msg="${1:-}" do_render="${2:-}"
-  msg="$(printf '%s' "$msg" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g')"
+  msg="$(printf '%s' "$msg" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr '\r\n' '  ' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
   [[ -z "$msg" ]] && return 0
   ACS_HUD_TOTAL_LOGS=$((ACS_HUD_TOTAL_LOGS + 1))
   ACS_HUD_LOGS+=("$msg")
@@ -91,21 +115,28 @@ acs_hud_render() {
   (( ACS_HUD_USE_ANSI == 0 )) && return 0
   local esc=$'\033'
   if (( ACS_HUD_LAST_LINES > 0 )); then
-    printf '%s[%dA' "$esc" "$ACS_HUD_LAST_LINES"
+    printf '%s[%dA\r%s[J' "$esc" "$ACS_HUD_LAST_LINES" "$esc"
   fi
+  local term_w max_line_w
+  term_w="$(_acs_hud_width)"
+  max_line_w=$((term_w - 1))
+  (( max_line_w < 39 )) && max_line_w=39
   local box_tl="+" box_tr="+" box_bl="+" box_br="+" box_h="-" box_v="|"
   local bar_full="#" bar_empty="-"
   if [[ "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" =~ [Uu][Tt][Ff]-?8 ]]; then
     box_tl="┌"; box_tr="┐"; box_bl="└"; box_br="┘"; box_h="─"; box_v="│"
     bar_full="█"; bar_empty="░"
   fi
-  local now elapsed bar_w filled empty bar eta_str lines=0
+  local now elapsed bar_w filled empty filled_str empty_str eta_str lines=0
   now="$(date +%s)"
   elapsed=$((now - ACS_HUD_START_TS))
-  bar_w=25
+  bar_w=$((max_line_w - 44))
+  (( bar_w > 25 )) && bar_w=25
+  (( bar_w < 10 )) && bar_w=10
   filled=$(( (ACS_HUD_PERCENT * bar_w) / 100 ))
   empty=$((bar_w - filled))
-  bar="$(_acs_hud_repeat "$bar_full" "$filled")$(_acs_hud_repeat "$bar_empty" "$empty")"
+  filled_str="$(_acs_hud_repeat "$bar_full" "$filled")"
+  empty_str="$(_acs_hud_repeat "$bar_empty" "$empty")"
   if (( ACS_HUD_PERCENT > 2 && ACS_HUD_PERCENT < 100 )); then
     eta_str="~$(( (elapsed * (100 - ACS_HUD_PERCENT)) / ACS_HUD_PERCENT ))s"
   elif (( ACS_HUD_PERCENT >= 100 )); then
@@ -113,52 +144,71 @@ acs_hud_render() {
   else
     eta_str="--"
   fi
-  printf '  \033[36m[%s]\033[0m  \033[1;37m%3d%%\033[0m  \033[90m•\033[0m  Elapsed: %ds  \033[90m•\033[0m  ETA: %s\033[K\n' "$bar" "$ACS_HUD_PERCENT" "$elapsed" "$eta_str"
+  printf '  \033[36m[%s\033[90m%s\033[36m]\033[0m  \033[1;37m%3d%%\033[0m  \033[90m•\033[0m  Elapsed: %ds  \033[90m•\033[0m  ETA: %s\033[K\n' "$filled_str" "$empty_str" "$ACS_HUD_PERCENT" "$elapsed" "$eta_str"
   printf '\033[K\n'
   lines=$((lines + 2))
 
-  local spin="${ACS_HUD_SPINNER[$ACS_HUD_SPIN_IDX]}" i title_col=50
+  local spin="${ACS_HUD_SPINNER[$ACS_HUD_SPIN_IDX]}" i title_col
+  title_col=$((max_line_w - 12))
+  (( title_col > 50 )) && title_col=50
+  (( title_col < 20 )) && title_col=20
   for ((i=0; i<${#ACS_HUD_TITLES[@]}; i++)); do
     local st="${ACS_HUD_STATUS[$i]}" title="${ACS_HUD_TITLES[$i]}" det="${ACS_HUD_DETAILS[$i]}" dur="${ACS_HUD_DURATIONS[$i]}"
-    local title_disp="$title"
-    if (( ${#title_disp} > title_col )); then
-      title_disp="${title_disp:0:$((title_col - 3))}..."
-    fi
+    local title_disp
+    title_disp="$(_acs_hud_trunc "$title" "$title_col")"
     case "$st" in
       done)   printf '  \033[32m✓\033[0m %-*s \033[90m%s\033[0m\033[K\n' "$title_col" "$title_disp" "$dur" ;;
       fail)   printf '  \033[31m✗\033[0m %-*s \033[31m%s\033[0m\033[K\n' "$title_col" "$title_disp" "$dur" ;;
       active)
+        local active_title avail_title avail_det det_disp
+        avail_title=$((max_line_w - 6))
+        (( avail_title < 12 )) && avail_title=12
+        active_title="$(_acs_hud_trunc "$title" "$avail_title")"
         if [[ -n "$det" ]]; then
-          printf '  \033[33m%s\033[0m \033[1;37m%s\033[0m \033[90m(%s)\033[0m\033[K\n' "$spin" "$title" "$det"
+          avail_det=$((max_line_w - (4 + ${#active_title} + 3)))
+          if (( avail_det > 4 )); then
+            det_disp="$(_acs_hud_trunc "$det" "$avail_det")"
+            printf '  \033[33m%s\033[0m \033[1;37m%s\033[0m \033[90m(%s)\033[0m\033[K\n' "$spin" "$active_title" "$det_disp"
+          else
+            printf '  \033[33m%s\033[0m \033[1;37m%s\033[0m\033[K\n' "$spin" "$active_title"
+          fi
         else
-          printf '  \033[33m%s\033[0m \033[1;37m%s\033[0m\033[K\n' "$spin" "$title"
+          printf '  \033[33m%s\033[0m \033[1;37m%s\033[0m\033[K\n' "$spin" "$active_title"
         fi
         ;;
-      *)      printf '  \033[90mo %s\033[0m\033[K\n' "$title" ;;
+      *)
+        local pend_title
+        pend_title="$(_acs_hud_trunc "$title" "$((max_line_w > 16 ? max_line_w - 4 : 12))")"
+        printf '  \033[90mo %s\033[0m\033[K\n' "$pend_title"
+        ;;
     esac
     lines=$((lines + 1))
   done
 
   printf '\033[K\n'
   lines=$((lines + 1))
-  local box_w=64 inner_w=62
+  local box_w=$((max_line_w - 4))
+  (( box_w > 64 )) && box_w=64
+  (( box_w < 20 )) && box_w=20
+  local inner_w=$((box_w - 2))
   local hdr=" LIVE LOG "
   (( ACS_HUD_TOTAL_LOGS > 0 )) && hdr=" LIVE LOG ($ACS_HUD_TOTAL_LOGS) "
+  hdr="$(_acs_hud_trunc "$hdr" "$inner_w")"
   local pad=$((box_w - ${#hdr} - 1))
   (( pad < 1 )) && pad=1
   printf '  \033[90m%s%s%s%s%s\033[0m\033[K\n' "$box_tl" "$box_h" "$hdr" "$(_acs_hud_repeat "$box_h" "$pad")" "$box_tr"
   lines=$((lines + 1))
   for ((i=0; i<ACS_HUD_LOG_HEIGHT; i++)); do
     local txt="${ACS_HUD_LOGS[$i]:-}"
-    if (( ${#txt} > inner_w )); then
-      txt="${txt:0:$((inner_w - 3))}..."
-    fi
+    txt="$(_acs_hud_trunc "$txt" "$inner_w")"
     printf '  \033[90m%s\033[0m \033[1;37m%-*s\033[0m \033[90m%s\033[0m\033[K\n' "$box_v" "$inner_w" "$txt" "$box_v"
     lines=$((lines + 1))
   done
   printf '  \033[90m%s%s%s\033[0m\033[K\n' "$box_bl" "$(_acs_hud_repeat "$box_h" "$box_w")" "$box_br"
   printf '\033[K\n'
-  printf '  \033[36m%s\033[0m\033[K\n' "$ACS_HUD_TIP"
+  local tip_disp
+  tip_disp="$(_acs_hud_trunc "$ACS_HUD_TIP" "$((max_line_w > 18 ? max_line_w - 2 : 16))")"
+  printf '  \033[36m%s\033[0m\033[K\n' "$tip_disp"
   lines=$((lines + 3))
   ACS_HUD_LAST_LINES=$lines
 }
