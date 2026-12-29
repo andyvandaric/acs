@@ -1,4 +1,4 @@
-﻿# hud.ps1 - Modular ANSI TUI HUD for ACS Installer / Uninstaller (Windows)
+# hud.ps1 - Modular ANSI TUI HUD for ACS Installer / Uninstaller (Windows)
 # Mirrors tools/pipeline/hud.py: ASCII logo, single progress bar, spinner checklist,
 # boxed LIVE LOG viewport, bottom random tip, and safe NO_COLOR/non-TTY fallback.
 

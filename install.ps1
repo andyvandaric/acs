@@ -1,4 +1,4 @@
-﻿# install.ps1 - Install ACS for Windows
+# install.ps1 - Install ACS for Windows
 # Usage: $env:ACS_DOWNLOAD_CODE="<CODE>"; irm https://dl.uikode.com/install.ps1 | iex
 # Or:    $env:ACS_DOWNLOAD_CODE="<CODE>"; pwsh -NoProfile -ExecutionPolicy Bypass -File install.ps1
 
