@@ -1047,7 +1047,27 @@ if ($acsProcs) {
 
 New-Item -ItemType Directory -Path "$INSTALL_DIR" -Force | Out-Null
 $targetExe = Join-Path $INSTALL_DIR "acs.exe"
-Copy-Item $TMP_FILE $targetExe -Force
+try {
+    Copy-Item $TMP_FILE $targetExe -Force -ErrorAction Stop
+} catch {
+    # Atomic swap fallback when acs.exe is still locked by AV or a slow-exiting child process
+    $oldExe = "$targetExe.old"
+    if (Test-Path -LiteralPath $oldExe) {
+        try { Remove-Item $oldExe -Force -ErrorAction Stop } catch { $oldExe = "$targetExe.old.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())" }
+    }
+    if (Test-Path -LiteralPath $targetExe) {
+        Rename-Item -LiteralPath $targetExe -NewName (Split-Path -Leaf $oldExe) -Force -ErrorAction Stop
+    }
+    try {
+        Copy-Item $TMP_FILE $targetExe -Force -ErrorAction Stop
+    } catch {
+        if (Test-Path -LiteralPath $oldExe) {
+            Rename-Item -LiteralPath $oldExe -NewName "acs.exe" -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    Remove-Item $oldExe -Force -ErrorAction SilentlyContinue
+}
 
 # Clean up legacy acs-cli.exe if present
 $legacyExe = Join-Path $INSTALL_DIR "acs-cli.exe"
