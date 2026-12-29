@@ -589,132 +589,267 @@ function Update-HudDownloadProgress {
     }
 }
 
+function Get-ManifestExpectedSize {
+    param([string]$ManifestPath, [string]$PlatformKey, [string]$ArtifactFile)
+    if (-not $ManifestPath -or -not (Test-Path -LiteralPath $ManifestPath)) { return 0 }
+    try {
+        $m = Get-Content -LiteralPath $ManifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($m.artifacts -and $m.artifacts.$PlatformKey -and $m.artifacts.$PlatformKey.size) {
+            return [long]$m.artifacts.$PlatformKey.size
+        }
+        if ($m.targets) {
+            foreach ($t in $m.targets) {
+                if (("$($t.os)-$($t.arch)" -eq $PlatformKey -or $t.file -eq $ArtifactFile) -and $t.size) {
+                    return [long]$t.size
+                }
+            }
+        }
+    } catch {}
+    return 0
+}
+
 function Invoke-StreamDownloadToFile {
-    param([string]$Url, [string]$OutPath)
-    # 1. On PowerShell 7+, use HttpClient streaming directly to FileStream
-    if ($PSVersionTable.PSVersion.Major -ge 7) {
-        try {
-            $client = [System.Net.Http.HttpClient]::new()
-            $client.Timeout = [TimeSpan]::FromMinutes(10)
+    param(
+        [string]$Url,
+        [string]$OutPath,
+        [string]$DeviceId = "",
+        [long]$ExpectedSize = 0
+    )
+    $maxAttempts = 6
+    $stallTimeoutMs = 60000
+    $lastErr = $null
+
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $existingBytes = 0
+        if (Test-Path -LiteralPath $OutPath) {
+            try { $existingBytes = (Get-Item -LiteralPath $OutPath).Length } catch { $existingBytes = 0 }
+        }
+        if ($attempt -gt 1) {
+            $delaySec = [math]::Min(10, $attempt * 2)
+            if ($existingBytes -gt 0) {
+                $resumeMb = [math]::Round($existingBytes / 1MB, 1)
+                Warn "Resuming download at $resumeMb MB (attempt $attempt/$maxAttempts in ${delaySec}s)..."
+            } else {
+                Warn "Retrying download (attempt $attempt/$maxAttempts in ${delaySec}s)..."
+            }
+            Start-Sleep -Seconds $delaySec
+        }
+
+        # 1. On PowerShell 7+, use HttpClient streaming directly to FileStream (InfiniteTimeSpan + 60s per-read stall timeout)
+        if ($PSVersionTable.PSVersion.Major -ge 7 -and $attempt -le ($maxAttempts - 1)) {
             try {
-                $resp = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                $client = [System.Net.Http.HttpClient]::new()
+                $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+                $reqMsg = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Url)
+                if ($DeviceId) {
+                    [void]$reqMsg.Headers.TryAddWithoutValidation("X-Device-Id", $DeviceId)
+                }
+                if ($existingBytes -gt 0) {
+                    $reqMsg.Headers.Range = [System.Net.Http.Headers.RangeHeaderValue]::new($existingBytes, $null)
+                }
+                $hdrCts = [System.Threading.CancellationTokenSource]::new(30000)
                 try {
-                    [void]$resp.EnsureSuccessStatusCode()
-                    $total = $resp.Content.Headers.ContentLength
-                    $totalMb = if ($total -and $total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
-                    $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-                    $fs = [System.IO.File]::Create($OutPath)
-                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
                     try {
-                        $buf = New-Object byte[] 81920
-                        $read = 0
-                        $lastMb = -1
-                        $lastLogMb = 0
-                        $lastHudMs = -250
-                        while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
-                            $fs.Write($buf, 0, $n)
-                            $read += $n
-                            $mb = [math]::Floor($read / 1MB)
-                            $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
-                            if ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi) {
-                                $nowMs = $sw.ElapsedMilliseconds
-                                if (($nowMs - $lastHudMs) -ge 250 -or ($total -and $read -ge $total)) {
-                                    $lastHudMs = $nowMs
-                                    Update-HudDownloadProgress -Read $read -Total $total -ElapsedSec $elapsed
+                        $resp = $client.SendAsync($reqMsg, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $hdrCts.Token).GetAwaiter().GetResult()
+                    } finally {
+                        $hdrCts.Dispose()
+                    }
+                    try {
+                        if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable -and $ExpectedSize -gt 0 -and $existingBytes -ge $ExpectedSize) {
+                            return
+                        }
+                        [void]$resp.EnsureSuccessStatusCode()
+                        $isPartial = ($resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent)
+                        $respLen = $resp.Content.Headers.ContentLength
+                        $total = if ($isPartial -and $resp.Content.Headers.ContentRange -and $resp.Content.Headers.ContentRange.Length) {
+                            [long]$resp.Content.Headers.ContentRange.Length
+                        } elseif ($isPartial -and $respLen -and $respLen -gt 0) {
+                            [long]($existingBytes + $respLen)
+                        } elseif (-not $isPartial -and $respLen -and $respLen -gt 0) {
+                            [long]$respLen
+                        } elseif ($ExpectedSize -gt 0) {
+                            [long]$ExpectedSize
+                        } else {
+                            0
+                        }
+                        $totalMb = if ($total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
+                        $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                        if ($isPartial -and $existingBytes -gt 0) {
+                            $fs = [System.IO.File]::Open($OutPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                            $read = [long]$existingBytes
+                        } else {
+                            $fs = [System.IO.File]::Create($OutPath)
+                            $read = [long]0
+                        }
+                        $startRead = $read
+                        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                        try {
+                            $buf = New-Object byte[] 81920
+                            $lastMb = -1
+                            $lastLogMb = [math]::Floor($read / 1MB)
+                            $lastHudMs = -250
+                            while ($true) {
+                                $readCts = [System.Threading.CancellationTokenSource]::new($stallTimeoutMs)
+                                try {
+                                    $n = $stream.ReadAsync($buf, 0, $buf.Length, $readCts.Token).GetAwaiter().GetResult()
+                                } finally {
+                                    $readCts.Dispose()
                                 }
-                            } else {
-                                if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
-                                    $lastMb = $mb
-                                    $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
-                                    Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
-                                }
-                                Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
-                                if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
-                                    $lastLogMb = $mb
-                                    if ($totalMb -gt 0) {
-                                        Info "  Progress: $mb MB / $totalMb MB"
-                                    } else {
-                                        Info "  Progress: $mb MB"
+                                if ($n -le 0) { break }
+                                $fs.Write($buf, 0, $n)
+                                $read += $n
+                                $mb = [math]::Floor($read / 1MB)
+                                $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
+                                $sessionBytes = [math]::Max(0, $read - $startRead)
+                                if ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi) {
+                                    $nowMs = $sw.ElapsedMilliseconds
+                                    if (($nowMs - $lastHudMs) -ge 250 -or ($total -gt 0 -and $read -ge $total)) {
+                                        $lastHudMs = $nowMs
+                                        Update-HudDownloadProgress -Read $read -Total $total -ElapsedSec $elapsed
+                                    }
+                                } else {
+                                    if ($total -gt 0 -and $mb -ne $lastMb) {
+                                        $lastMb = $mb
+                                        $speedMb = [math]::Round(($sessionBytes / 1MB) / $elapsed, 2)
+                                        Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
+                                    }
+                                    Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
+                                    if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
+                                        $lastLogMb = $mb
+                                        if ($totalMb -gt 0) {
+                                            Info "  Progress: $mb MB / $totalMb MB"
+                                        } else {
+                                            Info "  Progress: $mb MB"
+                                        }
                                     }
                                 }
                             }
+                            if (-not $script:AcsHudActive -and -not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
+                            if (-not $script:AcsHudActive) { Write-Progress -Activity "Downloading ACS Binary" -Completed }
+                            return
+                        } finally {
+                            $fs.Dispose()
+                            $stream.Dispose()
                         }
-                        if (-not $script:AcsHudActive -and -not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
-                        if (-not $script:AcsHudActive) { Write-Progress -Activity "Downloading ACS Binary" -Completed }
-                        return
                     } finally {
-                        $fs.Dispose()
-                        $stream.Dispose()
+                        $resp.Dispose()
                     }
                 } finally {
-                    $resp.Dispose()
+                    $reqMsg.Dispose()
+                    $client.Dispose()
                 }
-            } finally {
-                $client.Dispose()
+            } catch {
+                $lastErr = $_
+                # Keep .part file so the next attempt can resume via HTTP Range.
+                Warn "Stream interrupted ($($_.Exception.Message)); retrying with resume..."
+                continue
+            }
+        }
+
+        # 2. PowerShell 5.1 (and final PS7 fallback): HttpWebRequest chunked streaming directly to FileStream
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Timeout = 900000
+        $req.ReadWriteTimeout = $stallTimeoutMs
+        if ($DeviceId) {
+            $req.Headers.Add("X-Device-Id", $DeviceId)
+        }
+        if ($existingBytes -gt 0) {
+            $req.AddRange([long]$existingBytes)
+        }
+        $resp = $null
+        $stream = $null
+        $fs = $null
+        try {
+            $resp = $req.GetResponse()
+            $isPartial = ($resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent)
+            $respLen = $resp.ContentLength
+            $contentRangeHeader = $resp.Headers["Content-Range"]
+            $totalFromRange = 0
+            if ($isPartial -and $contentRangeHeader -and ($contentRangeHeader -match '/(\d+)$')) {
+                $totalFromRange = [long]$Matches[1]
+            }
+            $total = if ($totalFromRange -gt 0) {
+                $totalFromRange
+            } elseif ($isPartial -and $respLen -gt 0) {
+                [long]($existingBytes + $respLen)
+            } elseif (-not $isPartial -and $respLen -gt 0) {
+                [long]$respLen
+            } elseif ($ExpectedSize -gt 0) {
+                [long]$ExpectedSize
+            } else {
+                0
+            }
+            $totalMb = if ($total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
+            $stream = $resp.GetResponseStream()
+            if ($isPartial -and $existingBytes -gt 0) {
+                $fs = [System.IO.File]::Open($OutPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                $read = [long]$existingBytes
+            } else {
+                $fs = [System.IO.File]::Create($OutPath)
+                $read = [long]0
+            }
+            $startRead = $read
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $buf = New-Object byte[] 81920
+            $lastMb = -1
+            $lastLogMb = [math]::Floor($read / 1MB)
+            $lastHudMs = -250
+            while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                $fs.Write($buf, 0, $n)
+                $read += $n
+                $mb = [math]::Floor($read / 1MB)
+                $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
+                $sessionBytes = [math]::Max(0, $read - $startRead)
+                if ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi) {
+                    $nowMs = $sw.ElapsedMilliseconds
+                    if (($nowMs - $lastHudMs) -ge 250 -or ($total -gt 0 -and $read -ge $total)) {
+                        $lastHudMs = $nowMs
+                        Update-HudDownloadProgress -Read $read -Total $total -ElapsedSec $elapsed
+                    }
+                } else {
+                    if ($total -gt 0 -and $mb -ne $lastMb) {
+                        $lastMb = $mb
+                        $speedMb = [math]::Round(($sessionBytes / 1MB) / $elapsed, 2)
+                        Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
+                    }
+                    Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
+                    if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
+                        $lastLogMb = $mb
+                        if ($totalMb -gt 0) {
+                            Info "  Progress: $mb MB / $totalMb MB"
+                        } else {
+                            Info "  Progress: $mb MB"
+                        }
+                    }
+                }
+            }
+            if (-not $script:AcsHudActive -and -not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
+            if (-not $script:AcsHudActive) { Write-Progress -Activity "Downloading ACS Binary" -Completed }
+            return
+        } catch [System.Net.WebException] {
+            $weResp = $_.Exception.Response
+            if ($weResp -and $weResp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable -and $ExpectedSize -gt 0 -and $existingBytes -ge $ExpectedSize) {
+                return
+            }
+            $lastErr = $_
+            # Keep .part file across retries so resume can pick up from last written byte.
+            if ($attempt -lt $maxAttempts) {
+                Warn "Stream interrupted ($($_.Exception.Message)); retrying with resume..."
             }
         } catch {
-            Remove-Item $OutPath -Force -ErrorAction SilentlyContinue
-            Warn "Stream interrupted ($($_.Exception.Message)); retrying via fallback client..."
+            $lastErr = $_
+            if ($attempt -lt $maxAttempts) {
+                Warn "Stream interrupted ($($_.Exception.Message)); retrying with resume..."
+            }
+        } finally {
+            if ($fs) { $fs.Dispose() }
+            if ($stream) { $stream.Dispose() }
+            if ($resp) { $resp.Close() }
         }
     }
 
-    # 2. PowerShell 5.1 fallback: HttpWebRequest chunked streaming directly to FileStream
-    $req = [System.Net.HttpWebRequest]::Create($Url)
-    $req.Timeout = 600000
-    $resp = $null
-    $stream = $null
-    $fs = $null
-    try {
-        $resp = $req.GetResponse()
-        $total = $resp.ContentLength
-        $totalMb = if ($total -and $total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
-        $stream = $resp.GetResponseStream()
-        $fs = [System.IO.File]::Create($OutPath)
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $buf = New-Object byte[] 81920
-        $read = 0
-        $lastMb = -1
-        $lastLogMb = 0
-        $lastHudMs = -250
-        while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
-            $fs.Write($buf, 0, $n)
-            $read += $n
-            $mb = [math]::Floor($read / 1MB)
-            $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
-            if ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi) {
-                $nowMs = $sw.ElapsedMilliseconds
-                if (($nowMs - $lastHudMs) -ge 250 -or ($total -and $read -ge $total)) {
-                    $lastHudMs = $nowMs
-                    Update-HudDownloadProgress -Read $read -Total $total -ElapsedSec $elapsed
-                }
-            } else {
-                if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
-                    $lastMb = $mb
-                    $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
-                    Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
-                }
-                Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
-                if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
-                    $lastLogMb = $mb
-                    if ($totalMb -gt 0) {
-                        Info "  Progress: $mb MB / $totalMb MB"
-                    } else {
-                        Info "  Progress: $mb MB"
-                    }
-                }
-            }
-        }
-        if (-not $script:AcsHudActive -and -not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
-        if (-not $script:AcsHudActive) { Write-Progress -Activity "Downloading ACS Binary" -Completed }
-    } catch {
-        if ($fs) { $fs.Dispose(); $fs = $null }
-        Remove-Item $OutPath -Force -ErrorAction SilentlyContinue
-        throw
-    } finally {
-        if ($fs) { $fs.Dispose() }
-        if ($stream) { $stream.Dispose() }
-        if ($resp) { $resp.Close() }
-    }
+    if ($lastErr) { throw $lastErr }
+    throw "Download stream failed after $maxAttempts attempts."
 }
 
 # --- Stage 2: Download binary (Authorized Ticket Stream) ---------------------
@@ -805,8 +940,9 @@ Set-HudStageSafe -Index 2 -Status "done" -Percent 30
 Set-HudStageSafe -Index 3 -Status "active" -Percent 30
 Info "Downloading $FILE_NAME via authorized secure stream..."
 
+$EXPECTED_SIZE = Get-ManifestExpectedSize -ManifestPath $MANIFEST_FILE -PlatformKey $PLATFORM -ArtifactFile $FILE_NAME
 try {
-    Invoke-StreamDownloadToFile -Url $DOWNLOAD_STREAM_URL -OutPath $TMP_PART
+    Invoke-StreamDownloadToFile -Url $DOWNLOAD_STREAM_URL -OutPath $TMP_PART -DeviceId $DEVICE_ID -ExpectedSize $EXPECTED_SIZE
 } catch {
     Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "Unduhan stream biner gagal: $($_.Exception.Message)"

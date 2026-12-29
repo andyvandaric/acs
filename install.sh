@@ -593,15 +593,36 @@ fi
 hud_stage 3 "active" "" 30
 info "Downloading ${FILE_NAME} via authorized secure stream..."
 
-if (( ACS_HUD_ACTIVE == 1 && ${ACS_HUD_USE_ANSI:-0} == 1 )); then
-  acs_hud_log "Streaming ${FILE_NAME}..." render
-  if ! curl -fsSL --retry 3 --retry-connrefused --connect-timeout 15 --max-time 600 "${DOWNLOAD_STREAM_URL}" -o "${TMP_FILE}"; then
-    err "Unduhan stream biner gagal. Silakan coba kembali dengan kode baru dari Member Area."
+download_stream_with_resume() {
+  local url="$1"
+  local out_file="$2"
+  local max_attempts=6
+  local attempt=1
+  local curl_extra=()
+  if (( ACS_HUD_ACTIVE == 1 && ${ACS_HUD_USE_ANSI:-0} == 1 )); then
+    acs_hud_log "Streaming ${FILE_NAME}..." render
+  else
+    curl_extra=(--progress-bar)
   fi
-else
-  if ! curl -fsSL --progress-bar --retry 3 --retry-connrefused --connect-timeout 15 --max-time 600 "${DOWNLOAD_STREAM_URL}" -o "${TMP_FILE}"; then
-    err "Unduhan stream biner gagal. Silakan coba kembali dengan kode baru dari Member Area."
-  fi
+  while (( attempt <= max_attempts )); do
+    if (( attempt > 1 )); then
+      local delay=$(( attempt * 2 ))
+      (( delay > 10 )) && delay=10
+      warn "Stream interrupted; resuming download (attempt ${attempt}/${max_attempts} in ${delay}s)..."
+      sleep "$delay"
+    fi
+    if curl -fsSL "${curl_extra[@]}" -C - --retry 3 --retry-connrefused \
+      --connect-timeout 20 --speed-limit 1024 --speed-time 60 --max-time 0 \
+      "${url}" -o "${out_file}"; then
+      return 0
+    fi
+    attempt=$(( attempt + 1 ))
+  done
+  return 1
+}
+
+if ! download_stream_with_resume "${DOWNLOAD_STREAM_URL}" "${TMP_FILE}"; then
+  err "Unduhan stream biner gagal. Silakan coba kembali dengan kode baru dari Member Area."
 fi
 
 if [[ ! -f "$TMP_FILE" ]]; then
