@@ -391,10 +391,33 @@ API_BASE="${ACS_API_URL:-https://api.uikode.com}"
 API_BASE="${API_BASE%/}"
 info "Requesting authorized download ticket from ${API_BASE}..."
 
+detect_device_id() {
+  local raw=""
+  if [[ -r /etc/machine-id ]]; then
+    raw="$(tr -d '[:space:]' < /etc/machine-id)"
+  elif [[ -r /var/lib/dbus/machine-id ]]; then
+    raw="$(tr -d '[:space:]' < /var/lib/dbus/machine-id)"
+  elif command -v ioreg >/dev/null 2>&1; then
+    raw="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/{print $4; exit}')"
+  fi
+  if [[ -z "$raw" ]]; then
+    raw="$(hostname 2>/dev/null || echo unknown)-$(uname -m 2>/dev/null || echo unknown)-$(id -un 2>/dev/null || echo unknown)"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf 'acs-dl:%s' "$raw" | sha256sum | awk '{print substr($1, 1, 32)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf 'acs-dl:%s' "$raw" | shasum -a 256 | awk '{print substr($1, 1, 32)}'
+  else
+    printf '%s' "$raw" | tr -cd 'a-zA-Z0-9_-' | cut -c1-32
+  fi
+}
+
+DEVICE_ID="$(detect_device_id)"
+
 if [[ -n "$DOWNLOAD_CODE" ]]; then
-  REQ_PAYLOAD="{\"code\":\"${DOWNLOAD_CODE}\",\"platform\":\"${PLATFORM}\",\"product\":\"acs-core\"}"
+  REQ_PAYLOAD="{\"code\":\"${DOWNLOAD_CODE}\",\"platform\":\"${PLATFORM}\",\"product\":\"acs-core\",\"device_id\":\"${DEVICE_ID}\"}"
 else
-  REQ_PAYLOAD="{\"license_key\":\"${LICENSE_KEY}\",\"platform\":\"${PLATFORM}\",\"product\":\"acs-core\""
+  REQ_PAYLOAD="{\"license_key\":\"${LICENSE_KEY}\",\"platform\":\"${PLATFORM}\",\"product\":\"acs-core\",\"device_id\":\"${DEVICE_ID}\""
   if [[ -n "$EXPLICIT_PACK" ]]; then
     REQ_PAYLOAD="${REQ_PAYLOAD},\"pack\":\"${EXPLICIT_PACK}\""
   fi

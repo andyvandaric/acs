@@ -1,4 +1,4 @@
-# install.ps1 - Install ACS for Windows
+﻿# install.ps1 - Install ACS for Windows
 # Usage: $env:ACS_DOWNLOAD_CODE="<CODE>"; irm https://dl.uikode.com/install.ps1 | iex
 # Or:    $env:ACS_DOWNLOAD_CODE="<CODE>"; pwsh -NoProfile -ExecutionPolicy Bypass -File install.ps1
 
@@ -508,9 +508,31 @@ $TMP_FILE = Join-Path $TMP_DIR $FILE_NAME
 $API_BASE = if ($env:ACS_API_URL) { $env:ACS_API_URL.TrimEnd('/') } else { "https://api.uikode.com" }
 Info "Requesting authorized download ticket from $API_BASE..."
 
+function Get-DeterministicDeviceId {
+    $raw = ""
+    try {
+        $reg = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name "MachineGuid" -ErrorAction Stop
+        if ($reg -and $reg.MachineGuid) { $raw = [string]$reg.MachineGuid }
+    } catch {}
+    if (-not $raw) {
+        $raw = "$env:COMPUTERNAME-$env:PROCESSOR_IDENTIFIER-$env:USERNAME"
+    }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes("acs-dl:$raw")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLower().Substring(0, 32)
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+$DEVICE_ID = Get-DeterministicDeviceId
+
 $ticketPayload = @{
     platform = $PLATFORM
     product = "acs-core"
+    device_id = $DEVICE_ID
 }
 if ($DownloadCode) {
     $ticketPayload["code"] = $DownloadCode.Trim().ToUpper()
