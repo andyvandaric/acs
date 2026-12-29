@@ -291,20 +291,72 @@ $markWarn = if ($isPS7) { "`u{26A0}`u{FE0F}  " } else { "[WARN] " }
 $markErr = if ($isPS7) { "`u{274C} " } else { "[ERR] " }
 $markBolt = if ($isPS7) { "`u{26A1} " } else { ">> " }
 
-function Info($msg) { Write-Host "  $msg" }
-function Ok($msg) { Write-Host "$script:markOk$msg" -ForegroundColor Green }
-function Warn($msg) { Write-Host "$script:markWarn$msg" -ForegroundColor Yellow }
-function Err($msg) { Write-Host "$script:markErr$msg" -ForegroundColor Red; throw $msg }
+# --- Load modular HUD (local sibling or Sovereign CDN) -----------------------
+$script:AcsHudLoaded = $false
+$script:AcsHudActive = $false
+$script:AcsHudCurrentStage = -1
+try {
+    $localHud = if ($PSScriptRoot) { Join-Path $PSScriptRoot "hud.ps1" } else { $null }
+    if ($localHud -and (Test-Path -LiteralPath $localHud)) {
+        . $localHud
+        $script:AcsHudLoaded = $true
+    } else {
+        $hudCode = Invoke-RestMethod -Uri "https://dl.uikode.com/hud.ps1" -UseBasicParsing -TimeoutSec 10
+        if ($hudCode) {
+            $hudText = ([string]$hudCode).TrimStart([char]0xFEFF)
+            . ([scriptblock]::Create($hudText))
+            $script:AcsHudLoaded = $true
+        }
+    }
+} catch {
+    $script:AcsHudLoaded = $false
+}
 
-Write-Host ""
-Write-Host "    ___   ______________" -ForegroundColor Cyan
-Write-Host "   /   | / ____/ ____/" -ForegroundColor Cyan
-Write-Host "  / /| |/ /    \__ \  " -ForegroundColor Blue
-Write-Host " / ___ / /___ ___/ /  " -ForegroundColor Blue
-Write-Host "/_/  |_\____//____/   " -ForegroundColor Magenta
-Write-Host ""
-Write-Host "  Agnostic Config Suites  •  Sovereign Multi-Agent Stack" -ForegroundColor White
-Write-Host ("  " + ("-" * 54)) -ForegroundColor DarkGray
+function Set-HudStageSafe {
+    param(
+        [int]$Index,
+        [string]$Status,
+        [string]$Detail = "",
+        [int]$Percent = -1,
+        [string]$Title = ""
+    )
+    if ($script:AcsHudActive -and (Get-Command Set-AcsHudStage -ErrorAction SilentlyContinue)) {
+        $script:AcsHudCurrentStage = $Index
+        Set-AcsHudStage -Index $Index -Status $Status -Detail $Detail -Percent $Percent -Title $Title
+    }
+}
+
+function Info($msg) {
+    if ($script:AcsHudActive -and (Get-Command Add-AcsHudLog -ErrorAction SilentlyContinue)) {
+        Add-AcsHudLog -Message $msg
+    } else {
+        Write-Host "  $msg"
+    }
+}
+function Ok($msg) {
+    if ($script:AcsHudActive -and (Get-Command Add-AcsHudLog -ErrorAction SilentlyContinue)) {
+        Add-AcsHudLog -Message "OK: $msg"
+    } else {
+        Write-Host "$script:markOk$msg" -ForegroundColor Green
+    }
+}
+function Warn($msg) {
+    if ($script:AcsHudActive -and (Get-Command Add-AcsHudLog -ErrorAction SilentlyContinue)) {
+        Add-AcsHudLog -Message "WARN: $msg"
+    } else {
+        Write-Host "$script:markWarn$msg" -ForegroundColor Yellow
+    }
+}
+function Err($msg) {
+    if ($script:AcsHudActive -and $script:AcsHudCurrentStage -ge 0 -and (Get-Command Set-AcsHudStage -ErrorAction SilentlyContinue)) {
+        Add-AcsHudLog -Message "ERR: $msg"
+        Set-AcsHudStage -Index $script:AcsHudCurrentStage -Status "fail"
+        $script:AcsHudActive = $false
+    }
+    Write-Host "$script:markErr$msg" -ForegroundColor Red
+    throw $msg
+}
+
 $script:AcsTips = @(
     "Tip: Use 'acs doctor --check' anytime to audit stack health.",
     "Tip: Open http://localhost:20130 for the local ACS Dashboard.",
@@ -312,10 +364,12 @@ $script:AcsTips = @(
     "Tip: Pass NO_COLOR=1 to disable ANSI styling in CI logs."
 )
 $script:AcsTip = $script:AcsTips | Get-Random
-Write-Host ""
 
 function Write-DownloadBar {
     param([long]$Read, [long]$Total, [double]$ElapsedSec)
+    if ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi) {
+        return
+    }
     $mb = [math]::Round($Read / 1MB, 1)
     $speed = if ($ElapsedSec -gt 0.2) { [math]::Round(($Read / 1MB) / $ElapsedSec, 1) } else { 0.0 }
     if ($env:NO_COLOR -or [Console]::IsOutputRedirected) {
@@ -364,10 +418,6 @@ if (-not $DownloadCode -and -not $LicenseKey) {
     throw "Instalasi dibatalkan: Download Code tidak ditemukan."
 }
 
-if ($TargetVersion) {
-    Info "Target Version: $tag (Pinned)"
-}
-
 # --- Detect Arch -------------------------------------------------------------
 $arch = if ([Environment]::Is64BitOperatingSystem) {
     if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or (Get-CimInstance Win32_Processor).Architecture -eq 12) {
@@ -381,6 +431,54 @@ $arch = if ([Environment]::Is64BitOperatingSystem) {
 
 $PLATFORM = "windows-$arch"
 $FILE_NAME = "acs-$PLATFORM.exe"
+
+# --- Initialize Modular HUD (or legacy banner fallback) ----------------------
+if ($script:AcsHudLoaded -and (Get-Command Initialize-AcsHud -ErrorAction SilentlyContinue)) {
+    $hudStages = @(
+        "Cleanup stale local cache & temp files",
+        "Fetch release manifest",
+        "Request authorized download ticket",
+        "Download $FILE_NAME",
+        "Verify SHA-256 integrity & install binary",
+        "Initialize ACS CLI & verify license",
+        "Setup stack & final health check"
+    )
+    Initialize-AcsHud -Stages $hudStages -LogHeight 6
+    $script:AcsHudActive = $true
+} else {
+    Write-Host ""
+    Write-Host "    ___   ______________" -ForegroundColor Cyan
+    Write-Host "   /   | / ____/ ____/" -ForegroundColor Cyan
+    Write-Host "  / /| |/ /    \__ \  " -ForegroundColor Blue
+    Write-Host " / ___ / /___ ___/ /  " -ForegroundColor Blue
+    Write-Host "/_/  |_\____//____/   " -ForegroundColor Magenta
+    Write-Host ""
+    Write-Host "  Agnostic Config Suites  •  Sovereign Multi-Agent Stack" -ForegroundColor White
+    Write-Host ("  " + ("-" * 54)) -ForegroundColor DarkGray
+    Write-Host ""
+}
+
+# --- Stage 0: Cleanup stale local cache & temp files -------------------------
+Set-HudStageSafe -Index 0 -Status "active" -Percent 5
+if ($script:AcsHudLoaded -and (Get-Command Invoke-AcsCacheCleanup -ErrorAction SilentlyContinue)) {
+    try {
+        $cleaned = Invoke-AcsCacheCleanup
+        if ($cleaned -and $cleaned.Count -gt 0) {
+            Info "Cleaned stale cache: $($cleaned -join ', ')"
+        } else {
+            Info "Local cache clean"
+        }
+    } catch {
+        Info "Cache cleanup skipped"
+    }
+} else {
+    Info "Local cache check complete"
+}
+Set-HudStageSafe -Index 0 -Status "done" -Percent 10
+
+if ($TargetVersion) {
+    Info "Target Version: $tag (Pinned)"
+}
 Info "Platform: $PLATFORM"
 
 # WHY: Zero-OOM 80 KB chunked streaming to unverified .part file before SHA-256
@@ -393,12 +491,12 @@ function Get-StagingDir {
     return $dir
 }
 
-# --- Fetch manifest for SHA-256 integrity (Dual-Track) -----------------------
+# --- Stage 1: Fetch manifest for SHA-256 integrity (Dual-Track) --------------
 # The manifest is saved to a file and parsed/verified by the downloaded acs
 # binary itself (--parse-install-manifest / --verify-install, chunk 8.3).
 # No manifest = no expected SHA = hard fail before the single-use download
 # code is consumed; SHA verification is never silently skipped.
-Write-Host ""
+Set-HudStageSafe -Index 1 -Status "active" -Percent 15
 Info "Fetching release manifest..."
 
 $TMP_DIR = Get-StagingDir
@@ -430,6 +528,29 @@ if (-not $manifestFetched) {
 }
 
 Info "Artifact: $FILE_NAME"
+Set-HudStageSafe -Index 1 -Status "done" -Percent 20
+
+function Update-HudDownloadProgress {
+    param([long]$Read, [long]$Total, [double]$ElapsedSec)
+    if (-not ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi)) { return }
+    $mb = [math]::Round($Read / 1MB, 1)
+    $speed = if ($ElapsedSec -gt 0.2) { [math]::Round(($Read / 1MB) / $ElapsedSec, 1) } else { 0.0 }
+    if ($Total -gt 0) {
+        $totalMb = [math]::Round($Total / 1MB, 1)
+        $frac = [math]::Min(1.0, $Read / [double]$Total)
+        $overallPct = [int](30 + [math]::Floor($frac * 45))
+        $eta = if ($speed -gt 0.1) { [math]::Max(0, [math]::Ceiling((($Total - $Read) / 1MB) / $speed)) } else { 0 }
+        $detail = "{0:N1} / {1:N1} MB" -f $mb, $totalMb
+        $logLine = "Streaming: {0:N1} / {1:N1} MB | {2:N1} MB/s | ETA {3}s" -f $mb, $totalMb, $speed, $eta
+        Set-HudStageSafe -Index 3 -Status "active" -Percent $overallPct -Title "Download $FILE_NAME ($detail)"
+        Add-AcsHudLog -Message $logLine -Render
+    } else {
+        $detail = "{0:N1} MB" -f $mb
+        $logLine = "Streaming: {0:N1} MB | {1:N1} MB/s" -f $mb, $speed
+        Set-HudStageSafe -Index 3 -Status "active" -Percent 50 -Title "Download $FILE_NAME ($detail)"
+        Add-AcsHudLog -Message $logLine -Render
+    }
+}
 
 function Invoke-StreamDownloadToFile {
     param([string]$Url, [string]$OutPath)
@@ -452,28 +573,37 @@ function Invoke-StreamDownloadToFile {
                         $read = 0
                         $lastMb = -1
                         $lastLogMb = 0
+                        $lastHudMs = -250
                         while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
                             $fs.Write($buf, 0, $n)
                             $read += $n
                             $mb = [math]::Floor($read / 1MB)
-                            if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
-                                $lastMb = $mb
-                                $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
-                                $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
-                                Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
-                            }
-                            Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
-                            if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
-                                $lastLogMb = $mb
-                                if ($totalMb -gt 0) {
-                                    Info "  Progress: $mb MB / $totalMb MB"
-                                } else {
-                                    Info "  Progress: $mb MB"
+                            $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
+                            if ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi) {
+                                $nowMs = $sw.ElapsedMilliseconds
+                                if (($nowMs - $lastHudMs) -ge 250 -or ($total -and $read -ge $total)) {
+                                    $lastHudMs = $nowMs
+                                    Update-HudDownloadProgress -Read $read -Total $total -ElapsedSec $elapsed
+                                }
+                            } else {
+                                if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
+                                    $lastMb = $mb
+                                    $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
+                                    Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
+                                }
+                                Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
+                                if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
+                                    $lastLogMb = $mb
+                                    if ($totalMb -gt 0) {
+                                        Info "  Progress: $mb MB / $totalMb MB"
+                                    } else {
+                                        Info "  Progress: $mb MB"
+                                    }
                                 }
                             }
                         }
-                        if (-not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
-                        Write-Progress -Activity "Downloading ACS Binary" -Completed
+                        if (-not $script:AcsHudActive -and -not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
+                        if (-not $script:AcsHudActive) { Write-Progress -Activity "Downloading ACS Binary" -Completed }
                         return
                     } finally {
                         $fs.Dispose()
@@ -508,28 +638,37 @@ function Invoke-StreamDownloadToFile {
         $read = 0
         $lastMb = -1
         $lastLogMb = 0
+        $lastHudMs = -250
         while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
             $fs.Write($buf, 0, $n)
             $read += $n
             $mb = [math]::Floor($read / 1MB)
-            if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
-                $lastMb = $mb
-                $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
-                $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
-                Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
-            }
-            Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
-            if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
-                $lastLogMb = $mb
-                if ($totalMb -gt 0) {
-                    Info "  Progress: $mb MB / $totalMb MB"
-                } else {
-                    Info "  Progress: $mb MB"
+            $elapsed = [math]::Max(0.01, $sw.Elapsed.TotalSeconds)
+            if ($script:AcsHudActive -and $script:AcsHudState -and $script:AcsHudState.UseAnsi) {
+                $nowMs = $sw.ElapsedMilliseconds
+                if (($nowMs - $lastHudMs) -ge 250 -or ($total -and $read -ge $total)) {
+                    $lastHudMs = $nowMs
+                    Update-HudDownloadProgress -Read $read -Total $total -ElapsedSec $elapsed
+                }
+            } else {
+                if ($total -and $total -gt 0 -and $mb -ne $lastMb) {
+                    $lastMb = $mb
+                    $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
+                    Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
+                }
+                Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
+                if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
+                    $lastLogMb = $mb
+                    if ($totalMb -gt 0) {
+                        Info "  Progress: $mb MB / $totalMb MB"
+                    } else {
+                        Info "  Progress: $mb MB"
+                    }
                 }
             }
         }
-        if (-not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
-        Write-Progress -Activity "Downloading ACS Binary" -Completed
+        if (-not $script:AcsHudActive -and -not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
+        if (-not $script:AcsHudActive) { Write-Progress -Activity "Downloading ACS Binary" -Completed }
     } catch {
         if ($fs) { $fs.Dispose(); $fs = $null }
         Remove-Item $OutPath -Force -ErrorAction SilentlyContinue
@@ -541,10 +680,10 @@ function Invoke-StreamDownloadToFile {
     }
 }
 
-# --- Download binary (Authorized Ticket Stream) -----------------------------
+# --- Stage 2: Download binary (Authorized Ticket Stream) ---------------------
 # WHY: Zero-leak gate — direct static downloads are prohibited. Binary is streamed
 # only to clients holding a valid single-use ticket bound to their terminal IP.
-Write-Host ""
+Set-HudStageSafe -Index 2 -Status "active" -Percent 25
 $TMP_PART = Join-Path $TMP_DIR "$FILE_NAME.part"
 $TMP_FILE = Join-Path $TMP_DIR $FILE_NAME
 
@@ -623,8 +762,10 @@ if (-not $LicenseKey -and $ticketResp.data.license_key) {
 }
 $DOWNLOAD_STREAM_URL = if ($downloadPath.StartsWith("http")) { $downloadPath } else { "$API_BASE$downloadPath" }
 Ok "Download ticket verified (expires in $($ticketResp.data.expires_in_seconds)s)"
+Set-HudStageSafe -Index 2 -Status "done" -Percent 30
 
-Write-Host ""
+# --- Stage 3: Download binary via authorized secure stream -------------------
+Set-HudStageSafe -Index 3 -Status "active" -Percent 30
 Info "Downloading $FILE_NAME via authorized secure stream..."
 
 try {
@@ -639,13 +780,16 @@ if ($partSize -lt 1000000) {
     Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
     Err "Unduhan biner gagal: ukuran file terlalu kecil atau kosong ($partSize bytes)."
 }
+$dlPartMB = [math]::Round($partSize / 1MB, 1)
+Set-HudStageSafe -Index 3 -Status "done" -Percent 75 -Title "Download $FILE_NAME ($dlPartMB MB)"
 
-# Verify SHA-256 via the downloaded binary (chunk 8.3 surface) -------------
+# --- Stage 4: Verify SHA-256 via the downloaded binary (chunk 8.3 surface) ---
 # Sequence, never an alternative: the binary parses the manifest and
 # self-verifies; any failure (parse error, mismatch, binary cannot run)
 # hard-fails before anything is copied into the install dir. There is no
 # in-script SHA fallback and no silent skip. The .part is first renamed to
 # its .exe name inside staging so Windows can execute the self-check.
+Set-HudStageSafe -Index 4 -Status "active" -Percent 78
 Move-Item -LiteralPath "$TMP_PART" -Destination "$TMP_FILE" -Force
 Info "Verifying SHA-256 integrity (acs --parse-install-manifest + --verify-install)..."
 $parsedManifest = $null
@@ -665,6 +809,7 @@ if (-not $EXPECTED_SHA) {
 }
 if ($VERSION) {
     Ok "Latest version: v$VERSION"
+    Set-HudStageSafe -Index 1 -Status "done" -Title "Fetch release manifest (v$VERSION)"
 }
 & "$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE"
 if ($LASTEXITCODE -ne 0) {
@@ -682,7 +827,6 @@ $dlMB = [math]::Round($dlSize / 1MB, 1)
 Ok "Download complete ($dlMB MB)"
 
 # --- Install -----------------------------------------------------------------
-Write-Host ""
 Info "Installing to $INSTALL_DIR..."
 
 # Stop running acs and acs-cli processes before overwriting binary (handles reinstall/update)
@@ -706,6 +850,10 @@ if (Test-Path -LiteralPath "$legacyExe") {
 
 Remove-Item -Recurse -Force -LiteralPath "$TMP_DIR" -ErrorAction SilentlyContinue
 Ok "Installed: $targetExe"
+Set-HudStageSafe -Index 4 -Status "done" -Percent 85
+
+# --- Stage 5: Initialize ACS CLI & verify license ----------------------------
+Set-HudStageSafe -Index 5 -Status "active" -Percent 88
 Info "Initializing ACS CLI & environment..."
 
 # --- Persona commands bootstrap ----------------------------------------------
@@ -775,7 +923,6 @@ try {
 # Probe verdicts here are advisory: they never persist auto_start=false.
 # stack-config.json is written once, after setup, from the post-setup
 # re-probe (phase 07 single-writer rule); this script never writes it.
-Write-Host ""
 Info "Checking environment and prerequisites..."
 
 $hasNodeOrBun = $false
@@ -802,7 +949,16 @@ if ($hasHeadroom) {
     Info "headroom not found yet (advisory, optional) - setup re-probes and owns the final stack-config"
 }
 
-# --- Configure Stack with License Verification -------------------------------
+if ($LicenseKey) {
+    Info "License key ready for auto-activation during setup"
+}
+Set-HudStageSafe -Index 5 -Status "done" -Percent 92
+
+# --- Stage 6: Configure Stack with License Verification ----------------------
+Set-HudStageSafe -Index 6 -Status "active" -Percent 95
+# Disable live ANSI redraw before launching interactive/streaming `acs setup`
+# so its output never fights HUD cursor-up positioning.
+$script:AcsHudActive = $false
 Write-Host ""
 if ($resolvedModules) {
     Info "Configuring ACS agentic stack (pack: $resolvedPack, modules: $resolvedModules)..."

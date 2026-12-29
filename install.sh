@@ -23,10 +23,78 @@ else
   NC=''
 fi
 
-info() { echo "  $*"; }
-ok() { echo "✅ $*"; }
-warn() { echo "⚠️  $*" >&2; }
-err() { echo "❌ $*" >&2; exit 1; }
+ACS_HUD_LOADED=0
+ACS_HUD_ACTIVE=0
+ACS_HUD_CURRENT_STAGE=-1
+ACS_HUD_TMP=""
+
+_load_acs_hud() {
+  local script_dir=""
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+  if [[ -n "$script_dir" && -f "${script_dir}/hud.sh" ]]; then
+    # shellcheck source=/dev/null
+    if source "${script_dir}/hud.sh" 2>/dev/null; then
+      ACS_HUD_LOADED=1
+      return 0
+    fi
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    ACS_HUD_TMP="$(mktemp 2>/dev/null || true)"
+    if [[ -n "$ACS_HUD_TMP" ]]; then
+      if curl -fsSL --connect-timeout 8 --max-time 12 "https://dl.uikode.com/hud.sh" -o "$ACS_HUD_TMP" 2>/dev/null && [[ -s "$ACS_HUD_TMP" ]]; then
+        # shellcheck source=/dev/null
+        if source "$ACS_HUD_TMP" 2>/dev/null; then
+          ACS_HUD_LOADED=1
+          return 0
+        fi
+      fi
+      rm -f "$ACS_HUD_TMP" 2>/dev/null || true
+      ACS_HUD_TMP=""
+    fi
+  fi
+  return 1
+}
+
+hud_stage() {
+  local idx="$1" st="$2" det="${3:-}" pct="${4:--1}" title="${5:-}"
+  if (( ACS_HUD_ACTIVE == 1 )) && declare -f acs_hud_stage >/dev/null 2>&1; then
+    ACS_HUD_CURRENT_STAGE="$idx"
+    acs_hud_stage "$idx" "$st" "$det" "$pct" "$title"
+  fi
+}
+
+info() {
+  if (( ACS_HUD_ACTIVE == 1 )) && declare -f acs_hud_log >/dev/null 2>&1; then
+    acs_hud_log "$*"
+  else
+    echo "  $*"
+  fi
+}
+ok() {
+  if (( ACS_HUD_ACTIVE == 1 )) && declare -f acs_hud_log >/dev/null 2>&1; then
+    acs_hud_log "OK: $*"
+  else
+    echo "✅ $*"
+  fi
+}
+warn() {
+  if (( ACS_HUD_ACTIVE == 1 )) && declare -f acs_hud_log >/dev/null 2>&1; then
+    acs_hud_log "WARN: $*"
+  else
+    echo "⚠️  $*" >&2
+  fi
+}
+err() {
+  if (( ACS_HUD_ACTIVE == 1 && ACS_HUD_CURRENT_STAGE >= 0 )) && declare -f acs_hud_stage >/dev/null 2>&1; then
+    acs_hud_log "ERR: $*"
+    acs_hud_stage "$ACS_HUD_CURRENT_STAGE" "fail"
+    ACS_HUD_ACTIVE=0
+  fi
+  echo "❌ $*" >&2
+  exit 1
+}
 
 ensure_system_path() {
   local base_path="${PATH:-/usr/local/bin:/usr/bin:/bin}"
@@ -48,6 +116,9 @@ ensure_system_path() {
 }
 
 cleanup_tmp() {
+  if [[ -n "${ACS_HUD_TMP:-}" && -f "${ACS_HUD_TMP}" ]]; then
+    rm -f "$ACS_HUD_TMP" 2>/dev/null || true
+  fi
   if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
     ensure_system_path >/dev/null 2>&1 || export PATH="${PATH:-}:/usr/local/bin:/usr/bin:/bin"
     if command -v rm >/dev/null 2>&1; then
@@ -300,11 +371,6 @@ if [[ -n "$VERSION_ARG" ]]; then
   FALLBACK_CDN_BASE="https://dl.uikode.com/${TAG}"
 fi
 
-echo ""
-echo "⚡ ACS — Agnostic Config Suites"
-echo "────────────────────────────────────"
-echo ""
-
 # ─── Download Code & License Key Validation (Zero-Leak Gate) ─────────────────
 if [[ -z "$DOWNLOAD_CODE" && -z "$LICENSE_KEY" ]]; then
   if [ -t 0 ]; then
@@ -325,10 +391,6 @@ Panduan Pengambilan Kode:
 2. Pada lisensi aktif Anda, klik 'Generate Download Code' (kode 8-karakter, berlaku 15 menit).
 3. Jalankan kembali perintah instalasi berikut di terminal:
    ACS_DOWNLOAD_CODE=\"<KODE_8_KARAKTER>\" curl -fsSL https://dl.uikode.com/install.sh | bash"
-fi
-
-if [[ -n "$VERSION_ARG" ]]; then
-  info "Target Version: ${TAG} (Pinned)"
 fi
 
 # ─── Detect OS/Arch ──────────────────────────────────────────────────────────
@@ -353,14 +415,48 @@ detect_platform() {
 }
 
 PLATFORM="$(detect_platform)"
+FILE_NAME="acs-${PLATFORM}"
+
+# ─── Initialize Modular HUD (or legacy banner fallback) ──────────────────────
+_load_acs_hud || true
+if (( ACS_HUD_LOADED == 1 )) && declare -f acs_hud_init >/dev/null 2>&1; then
+  acs_hud_init \
+    "Cleanup stale local cache & temp files" \
+    "Fetch release manifest" \
+    "Request authorized download ticket" \
+    "Download ${FILE_NAME}" \
+    "Verify SHA-256 integrity & install binary" \
+    "Initialize ACS CLI & verify license" \
+    "Setup stack & final health check"
+  ACS_HUD_ACTIVE=1
+else
+  echo ""
+  echo "⚡ ACS — Agnostic Config Suites"
+  echo "────────────────────────────────────"
+  echo ""
+fi
+
+# ─── Stage 0: Cleanup stale local cache & temp files ─────────────────────────
+hud_stage 0 "active" "" 5
+if (( ACS_HUD_ACTIVE == 1 )) && declare -f acs_cleanup_stale_cache >/dev/null 2>&1; then
+  acs_cleanup_stale_cache "$HOME/.acs" || true
+  info "Local cache checked"
+else
+  info "Local cache check complete"
+fi
+hud_stage 0 "done" "" 10
+
+if [[ -n "$VERSION_ARG" ]]; then
+  info "Target Version: ${TAG} (Pinned)"
+fi
 info "Platform: $PLATFORM"
 
-# ─── Fetch manifest for SHA-256 integrity (Dual-Track) ───────────────────────
+# ─── Stage 1: Fetch manifest for SHA-256 integrity (Dual-Track) ──────────────
 # The manifest is saved to a file and parsed/verified by the downloaded acs
 # binary itself (--parse-install-manifest / --verify-install, chunk 8.3).
 # No manifest = no expected SHA = hard fail before the single-use download
 # code is consumed; SHA verification is never silently skipped.
-echo ""
+hud_stage 1 "active" "" 15
 info "Fetching release manifest..."
 
 TMP_DIR="$(mktemp -d)"
@@ -378,13 +474,13 @@ fi
 
 VERSION=""
 EXPECTED_SHA=""
-FILE_NAME="acs-${PLATFORM}"
 info "Artifact: ${FILE_NAME}"
+hud_stage 1 "done" "" 20
 
-# ─── Download binary (Authorized Ticket Stream) ──────────────────────────────
+# ─── Stage 2: Download binary (Authorized Ticket Stream) ─────────────────────
 # WHY: Zero-leak gate — direct static downloads are prohibited. Binary is streamed
 # only to clients holding a valid single-use ticket bound to their terminal IP.
-echo ""
+hud_stage 2 "active" "" 25
 TMP_FILE="${TMP_DIR}/${FILE_NAME}"
 
 API_BASE="${ACS_API_URL:-https://api.uikode.com}"
@@ -469,6 +565,7 @@ else
 fi
 
 ok "Download ticket verified"
+hud_stage 2 "done" "" 30
 if [ -z "${LICENSE_KEY:-}" ] && [ -n "${TICKET_JSON:-}" ]; then
   TICKET_LIC="$(printf '%s' "$TICKET_JSON" | sed -n 's/.*"license_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
   if [ -n "$TICKET_LIC" ]; then
@@ -476,10 +573,20 @@ if [ -z "${LICENSE_KEY:-}" ] && [ -n "${TICKET_JSON:-}" ]; then
     export ACS_LICENSE_KEY="$LICENSE_KEY"
   fi
 fi
+
+# ─── Stage 3: Download binary via authorized secure stream ───────────────────
+hud_stage 3 "active" "" 30
 info "Downloading ${FILE_NAME} via authorized secure stream..."
 
-if ! curl -fsSL --progress-bar --retry 3 --retry-connrefused --connect-timeout 15 --max-time 600 "${DOWNLOAD_STREAM_URL}" -o "${TMP_FILE}"; then
-  err "Unduhan stream biner gagal. Silakan coba kembali dengan kode baru dari Member Area."
+if (( ACS_HUD_ACTIVE == 1 && ${ACS_HUD_USE_ANSI:-0} == 1 )); then
+  acs_hud_log "Streaming ${FILE_NAME}..." render
+  if ! curl -fsSL --retry 3 --retry-connrefused --connect-timeout 15 --max-time 600 "${DOWNLOAD_STREAM_URL}" -o "${TMP_FILE}"; then
+    err "Unduhan stream biner gagal. Silakan coba kembali dengan kode baru dari Member Area."
+  fi
+else
+  if ! curl -fsSL --progress-bar --retry 3 --retry-connrefused --connect-timeout 15 --max-time 600 "${DOWNLOAD_STREAM_URL}" -o "${TMP_FILE}"; then
+    err "Unduhan stream biner gagal. Silakan coba kembali dengan kode baru dari Member Area."
+  fi
 fi
 
 if [[ ! -f "$TMP_FILE" ]]; then
@@ -490,12 +597,15 @@ DL_SIZE="$(wc -c < "$TMP_FILE" | tr -d ' ')"
 if [[ "$DL_SIZE" -lt 1000000 ]]; then
   err "Download failed: file too small (${DL_SIZE} bytes)."
 fi
-ok "Downloaded: $(awk -v size="$DL_SIZE" 'BEGIN { printf "%.1f", size / 1048576 }') MB"
+DL_MB="$(awk -v size="$DL_SIZE" 'BEGIN { printf "%.1f", size / 1048576 }')"
+ok "Downloaded: ${DL_MB} MB"
+hud_stage 3 "done" "" 75 "Download ${FILE_NAME} (${DL_MB} MB)"
 
-# ─── Verify SHA-256 via the downloaded binary (chunk 8.3 surface) ───────────
+# ─── Stage 4: Verify SHA-256 via the downloaded binary (chunk 8.3 surface) ──
 # Sequence, never an alternative: the binary parses the manifest and
 # self-verifies; any failure (parse error, mismatch, binary cannot run)
 # hard-fails. There is no sha-tool fallback and no silent skip.
+hud_stage 4 "active" "" 78
 info "Verifying SHA-256 integrity (acs --parse-install-manifest + --verify-install)..."
 chmod +x "$TMP_FILE"
 if ! PARSED_MANIFEST="$("$TMP_FILE" --parse-install-manifest "$MANIFEST_FILE" 2>"${TMP_DIR}/parse.err")"; then
@@ -508,6 +618,7 @@ if [[ -z "$EXPECTED_SHA" ]]; then
 fi
 if [[ -n "$VERSION" ]]; then
   ok "Latest version: v${VERSION}"
+  hud_stage 1 "done" "" -1 "Fetch release manifest (v${VERSION})"
 fi
 if ! "$TMP_FILE" --verify-install "$TMP_FILE" "$MANIFEST_FILE"; then
   err "SHA-256 verification failed (see VERIFY_* error above). Installation aborted before install."
@@ -515,7 +626,6 @@ fi
 ok "SHA-256 verified"
 
 # ─── Install ─────────────────────────────────────────────────────────────────
-echo ""
 info "Installing to $INSTALL_DIR..."
 
 # Stop running ACS processes before overwriting binary (handles reinstall/update)
@@ -615,6 +725,10 @@ install_desktop_integration() {
 if ! install_desktop_integration; then
   warn "Desktop integration skipped: could not fetch or place the menu entry/icons - the ACS service itself is installed and unaffected"
 fi
+hud_stage 4 "done" "" 85
+
+# ─── Stage 5: Initialize ACS CLI & verify license ────────────────────────────
+hud_stage 5 "active" "" 88
 
 # ─── Persona commands bootstrap ──────────────────────────────────────────
 # Idempotent: `acs persona deploy` writes ~/.claude/commands/*.md.
@@ -719,7 +833,16 @@ else
   info "systemctl not found (container/minimal Linux) — persistent service registration skipped"
 fi
 
-# ─── Configure Stack with License Verification ─────────────────────────────
+if [[ -n "${LICENSE_KEY:-}" ]]; then
+  info "License key ready for auto-activation during setup"
+fi
+hud_stage 5 "done" "" 92
+
+# ─── Stage 6: Configure Stack with License Verification ──────────────────────
+hud_stage 6 "active" "" 95
+# Disable live ANSI redraw before launching interactive/streaming `acs setup`
+# so its output never fights HUD cursor-up positioning.
+ACS_HUD_ACTIVE=0
 echo ""
 if [[ -n "${RESOLVED_MODULES:-}" ]]; then
   info "Configuring ACS agentic stack (pack: ${RESOLVED_PACK:-full}, modules: ${RESOLVED_MODULES})..."

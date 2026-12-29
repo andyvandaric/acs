@@ -37,6 +37,7 @@ function Initialize-AcsHud {
         [int]$LogHeight = 6
     )
     $useAnsi = Test-AcsHudAnsi
+    $esc = [char]27
     $tip = $script:AcsHudTips | Get-Random
     $items = @()
     foreach ($s in $Stages) {
@@ -61,10 +62,13 @@ function Initialize-AcsHud {
         LastLines  = 0
     }
     if ($useAnsi) {
+        $logoColors = @("36", "36", "34", "34", "35")
         Write-Host ""
-        foreach ($line in $script:AcsHudLogo) {
-            Write-Host "  $line" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $script:AcsHudLogo.Count; $i++) {
+            $c = $logoColors[$i]
+            Write-Host "  $esc[${c}m$($script:AcsHudLogo[$i])$esc[0m"
         }
+        Write-Host "  $esc[1;37mAgnostic Config Suites  •  Sovereign Multi-Agent Stack$esc[0m"
         Write-Host ""
     } else {
         Write-Host ""
@@ -74,7 +78,10 @@ function Initialize-AcsHud {
 }
 
 function Add-AcsHudLog {
-    param([string]$Message)
+    param(
+        [string]$Message,
+        [switch]$Render
+    )
     if ($null -eq $script:AcsHudState) { return }
     $clean = ([string]$Message -replace "\x1b\[[0-9;?]*[A-Za-z]", "").Trim()
     if (-not $clean) { return }
@@ -83,7 +90,12 @@ function Add-AcsHudLog {
     while ($script:AcsHudState.Logs.Count -gt $script:AcsHudState.LogHeight) {
         $script:AcsHudState.Logs.RemoveAt(0)
     }
-    if (-not $script:AcsHudState.UseAnsi) {
+    if ($script:AcsHudState.UseAnsi) {
+        if ($Render) {
+            $script:AcsHudState.SpinnerIdx = ($script:AcsHudState.SpinnerIdx + 1) % $script:AcsHudSpinner.Count
+            Render-AcsHud
+        }
+    } else {
         Write-Host "  $clean"
     }
 }
@@ -94,12 +106,14 @@ function Set-AcsHudStage {
         [ValidateSet("pending", "active", "done", "fail")]
         [string]$Status,
         [string]$Detail = "",
-        [int]$Percent = -1
+        [int]$Percent = -1,
+        [string]$Title = ""
     )
     if ($null -eq $script:AcsHudState) { return }
     if ($Index -lt 0 -or $Index -ge $script:AcsHudState.Stages.Count) { return }
     $st = $script:AcsHudState.Stages[$Index]
     $now = [datetime]::UtcNow
+    if ($Title -ne "") { $st.Title = $Title }
     if ($Status -eq "active" -and $null -eq $st.StartAt) {
         $st.StartAt = $now
     }
@@ -139,17 +153,19 @@ function Render-AcsHud {
         $eta = [math]::Max(1, [math]::Round(($elapsed * (100 - $pct)) / $pct))
         "~${eta}s"
     } elseif ($pct -ge 100) { "0s" } else { "--" }
-    $out.Add(("  $esc[36m[$bar]$esc[0m  {0,3}%  •  Elapsed: {1:N1}s  •  ETA: $etaStr" -f $pct, $elapsed))
+    $out.Add(("  $esc[36m[$bar]$esc[0m  $esc[1;37m{0,3}%$esc[0m  $esc[90m•$esc[0m  Elapsed: {1:N1}s  $esc[90m•$esc[0m  ETA: $etaStr" -f $pct, $elapsed))
     $out.Add("")
 
     $spin = $script:AcsHudSpinner[$s.SpinnerIdx]
+    $titleCol = 50
     foreach ($st in $s.Stages) {
+        $titlePad = if ($st.Title.Length -gt $titleCol) { $st.Title.Substring(0, $titleCol - 3) + "..." } else { $st.Title.PadRight($titleCol) }
         $line = switch ($st.Status) {
-            "done"   { "  $esc[32m✓$esc[0m $($st.Title.PadRight(44)) $esc[90m$($st.Duration)$esc[0m" }
-            "fail"   { "  $esc[31m✗$esc[0m $($st.Title.PadRight(44)) $esc[31m$($st.Duration)$esc[0m" }
+            "done"   { "  $esc[32m✓$esc[0m $titlePad $esc[90m$($st.Duration)$esc[0m" }
+            "fail"   { "  $esc[31m✗$esc[0m $titlePad $esc[31m$($st.Duration)$esc[0m" }
             "active" {
                 $d = if ($st.Detail) { " $esc[90m($($st.Detail))$esc[0m" } else { "" }
-                "  $esc[33m$spin$esc[0m $($st.Title)$d"
+                "  $esc[33m$spin$esc[0m $esc[1;37m$($st.Title)$esc[0m$d"
             }
             default  { "  $esc[90mo $($st.Title)$esc[0m" }
         }
@@ -159,11 +175,11 @@ function Render-AcsHud {
     $out.Add("")
     $boxW = 64
     $hdr = if ($s.TotalLogs -gt 0) { " LIVE LOG ($($s.TotalLogs)) " } else { " LIVE LOG " }
-    $out.Add("  $esc[90m┌─$hdr" + ("─" * [math]::Max(2, $boxW - $hdr.Length - 2)) + "┐$esc[0m")
+    $out.Add("  $esc[90m┌─$hdr" + ("─" * [math]::Max(1, $boxW - $hdr.Length - 1)) + "┐$esc[0m")
     for ($i = 0; $i -lt $s.LogHeight; $i++) {
         $txt = if ($i -lt $s.Logs.Count) { $s.Logs[$i] } else { "" }
         if ($txt.Length -gt ($boxW - 2)) { $txt = $txt.Substring(0, $boxW - 5) + "..." }
-        $out.Add("  $esc[90m│$esc[0m " + $txt.PadRight($boxW - 2) + " $esc[90m│$esc[0m")
+        $out.Add("  $esc[90m│$esc[0m $esc[1;37m" + $txt.PadRight($boxW - 2) + "$esc[0m $esc[90m│$esc[0m")
     }
     $out.Add("  $esc[90m└" + ("─" * $boxW) + "┘$esc[0m")
     $out.Add("")

@@ -25,6 +25,12 @@ declare -a ACS_HUD_DURATIONS=()
 declare -a ACS_HUD_START=()
 declare -a ACS_HUD_LOGS=()
 
+_acs_hud_repeat() {
+  local ch="$1" count="$2" out="" i
+  for ((i=0; i<count; i++)); do out+="$ch"; done
+  printf '%s' "$out"
+}
+
 acs_hud_init() {
   ACS_HUD_LOG_HEIGHT="${ACS_HUD_LOG_HEIGHT:-6}"
   ACS_HUD_TITLES=("$@")
@@ -56,7 +62,8 @@ acs_hud_init() {
     printf '  \033[36m   /   |  / ____// ___/\033[0m\n'
     printf '  \033[34m  / /| | / /     \\__ \\ \033[0m\n'
     printf '  \033[34m / ___ |/ /___  ___/ / \033[0m\n'
-    printf '  \033[35m/_/  |_|\\____/ /____/  \033[0m\n\n'
+    printf '  \033[35m/_/  |_|\\____/ /____/  \033[0m\n'
+    printf '  \033[1;37mAgnostic Config Suites  •  Sovereign Multi-Agent Stack\033[0m\n\n'
   else
     ACS_HUD_USE_ANSI=0
     printf '\n  ACS - Agnostic Config Suites\n\n'
@@ -64,7 +71,7 @@ acs_hud_init() {
 }
 
 acs_hud_log() {
-  local msg="${1:-}"
+  local msg="${1:-}" do_render="${2:-}"
   msg="$(printf '%s' "$msg" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g')"
   [[ -z "$msg" ]] && return 0
   ACS_HUD_TOTAL_LOGS=$((ACS_HUD_TOTAL_LOGS + 1))
@@ -74,6 +81,9 @@ acs_hud_log() {
   done
   if (( ACS_HUD_USE_ANSI == 0 )); then
     printf '  %s\n' "$msg"
+  elif [[ "$do_render" == "render" ]]; then
+    ACS_HUD_SPIN_IDX=$(( (ACS_HUD_SPIN_IDX + 1) % ${#ACS_HUD_SPINNER[@]} ))
+    acs_hud_render
   fi
 }
 
@@ -83,13 +93,19 @@ acs_hud_render() {
   if (( ACS_HUD_LAST_LINES > 0 )); then
     printf '%s[%dA' "$esc" "$ACS_HUD_LAST_LINES"
   fi
+  local box_tl="+" box_tr="+" box_bl="+" box_br="+" box_h="-" box_v="|"
+  local bar_full="#" bar_empty="-"
+  if [[ "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" =~ [Uu][Tt][Ff]-?8 ]]; then
+    box_tl="┌"; box_tr="┐"; box_bl="└"; box_br="┘"; box_h="─"; box_v="│"
+    bar_full="█"; bar_empty="░"
+  fi
   local now elapsed bar_w filled empty bar eta_str lines=0
   now="$(date +%s)"
   elapsed=$((now - ACS_HUD_START_TS))
   bar_w=25
   filled=$(( (ACS_HUD_PERCENT * bar_w) / 100 ))
   empty=$((bar_w - filled))
-  bar="$(printf '%*s' "$filled" '' | tr ' ' '#')$(printf '%*s' "$empty" '' | tr ' ' '-')"
+  bar="$(_acs_hud_repeat "$bar_full" "$filled")$(_acs_hud_repeat "$bar_empty" "$empty")"
   if (( ACS_HUD_PERCENT > 2 && ACS_HUD_PERCENT < 100 )); then
     eta_str="~$(( (elapsed * (100 - ACS_HUD_PERCENT)) / ACS_HUD_PERCENT ))s"
   elif (( ACS_HUD_PERCENT >= 100 )); then
@@ -97,21 +113,25 @@ acs_hud_render() {
   else
     eta_str="--"
   fi
-  printf '  \033[36m[%s]\033[0m  %3d%%  •  Elapsed: %ds  •  ETA: %s\033[K\n' "$bar" "$ACS_HUD_PERCENT" "$elapsed" "$eta_str"
+  printf '  \033[36m[%s]\033[0m  \033[1;37m%3d%%\033[0m  \033[90m•\033[0m  Elapsed: %ds  \033[90m•\033[0m  ETA: %s\033[K\n' "$bar" "$ACS_HUD_PERCENT" "$elapsed" "$eta_str"
   printf '\033[K\n'
   lines=$((lines + 2))
 
-  local spin="${ACS_HUD_SPINNER[$ACS_HUD_SPIN_IDX]}" i
+  local spin="${ACS_HUD_SPINNER[$ACS_HUD_SPIN_IDX]}" i title_col=50
   for ((i=0; i<${#ACS_HUD_TITLES[@]}; i++)); do
     local st="${ACS_HUD_STATUS[$i]}" title="${ACS_HUD_TITLES[$i]}" det="${ACS_HUD_DETAILS[$i]}" dur="${ACS_HUD_DURATIONS[$i]}"
+    local title_disp="$title"
+    if (( ${#title_disp} > title_col )); then
+      title_disp="${title_disp:0:$((title_col - 3))}..."
+    fi
     case "$st" in
-      done)   printf '  \033[32m✓\033[0m %-44s \033[90m%s\033[0m\033[K\n' "$title" "$dur" ;;
-      fail)   printf '  \033[31m✗\033[0m %-44s \033[31m%s\033[0m\033[K\n' "$title" "$dur" ;;
+      done)   printf '  \033[32m✓\033[0m %-*s \033[90m%s\033[0m\033[K\n' "$title_col" "$title_disp" "$dur" ;;
+      fail)   printf '  \033[31m✗\033[0m %-*s \033[31m%s\033[0m\033[K\n' "$title_col" "$title_disp" "$dur" ;;
       active)
         if [[ -n "$det" ]]; then
-          printf '  \033[33m%s\033[0m %s \033[90m(%s)\033[0m\033[K\n' "$spin" "$title" "$det"
+          printf '  \033[33m%s\033[0m \033[1;37m%s\033[0m \033[90m(%s)\033[0m\033[K\n' "$spin" "$title" "$det"
         else
-          printf '  \033[33m%s\033[0m %s\033[K\n' "$spin" "$title"
+          printf '  \033[33m%s\033[0m \033[1;37m%s\033[0m\033[K\n' "$spin" "$title"
         fi
         ;;
       *)      printf '  \033[90mo %s\033[0m\033[K\n' "$title" ;;
@@ -121,16 +141,22 @@ acs_hud_render() {
 
   printf '\033[K\n'
   lines=$((lines + 1))
+  local box_w=64 inner_w=62
   local hdr=" LIVE LOG "
   (( ACS_HUD_TOTAL_LOGS > 0 )) && hdr=" LIVE LOG ($ACS_HUD_TOTAL_LOGS) "
-  printf '  \033[90m+-%s--------------------------------------------------+\033[0m\033[K\n' "$hdr"
+  local pad=$((box_w - ${#hdr} - 1))
+  (( pad < 1 )) && pad=1
+  printf '  \033[90m%s%s%s%s%s\033[0m\033[K\n' "$box_tl" "$box_h" "$hdr" "$(_acs_hud_repeat "$box_h" "$pad")" "$box_tr"
   lines=$((lines + 1))
   for ((i=0; i<ACS_HUD_LOG_HEIGHT; i++)); do
     local txt="${ACS_HUD_LOGS[$i]:-}"
-    printf '  \033[90m|\033[0m %-60.60s \033[90m|\033[0m\033[K\n' "$txt"
+    if (( ${#txt} > inner_w )); then
+      txt="${txt:0:$((inner_w - 3))}..."
+    fi
+    printf '  \033[90m%s\033[0m \033[1;37m%-*s\033[0m \033[90m%s\033[0m\033[K\n' "$box_v" "$inner_w" "$txt" "$box_v"
     lines=$((lines + 1))
   done
-  printf '  \033[90m+--------------------------------------------------------------+\033[0m\033[K\n'
+  printf '  \033[90m%s%s%s\033[0m\033[K\n' "$box_bl" "$(_acs_hud_repeat "$box_h" "$box_w")" "$box_br"
   printf '\033[K\n'
   printf '  \033[36m%s\033[0m\033[K\n' "$ACS_HUD_TIP"
   lines=$((lines + 3))
@@ -138,9 +164,10 @@ acs_hud_render() {
 }
 
 acs_hud_stage() {
-  local idx="$1" st="$2" det="${3:-}" pct="${4:--1}"
+  local idx="$1" st="$2" det="${3:-}" pct="${4:--1}" new_title="${5:-}"
   local now
   now="$(date +%s)"
+  [[ -n "$new_title" ]] && ACS_HUD_TITLES[$idx]="$new_title"
   if [[ "$st" == "active" && "${ACS_HUD_START[$idx]:-0}" -eq 0 ]]; then
     ACS_HUD_START[$idx]="$now"
   fi
