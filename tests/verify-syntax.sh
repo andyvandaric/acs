@@ -56,9 +56,10 @@ test_primary_cdn() {
 assert_test "Primary CDN base is configured to dl.uikode.com" test_primary_cdn
 
 test_fallback_cdn() {
-  grep -q 'FALLBACK_CDN_BASE="https://github.com/andyvandaric/acs/releases/latest/download"' "${INSTALL_SH}"
+  grep -q 'FALLBACK_CDN_BASE="https://dl.uikode.com"' "${INSTALL_SH}" && \
+  ! grep -q 'github.com/andyvandaric/acs/releases' "${INSTALL_SH}"
 }
-assert_test "Fallback CDN base is configured to GitHub Releases" test_fallback_cdn
+assert_test "Fallback CDN base is configured to Sovereign CDN root (no GitHub binary fallback)" test_fallback_cdn
 
 test_dual_track_manifest() {
   grep -q 'MANIFEST_URL="\${PRIMARY_CDN_BASE}/manifest.json"' "${INSTALL_SH}" && \
@@ -132,10 +133,10 @@ assert_test "Inline Python parser correctly extracts version & SHA256" test_pyth
 
 # 5. Security & Verification
 test_sha_verification() {
-  grep -q 'ACTUAL_SHA=' "${INSTALL_SH}" && \
-  grep -q 'SHA-256 mismatch!' "${INSTALL_SH}"
+  grep -q -- '--parse-install-manifest' "${INSTALL_SH}" && \
+  grep -q -- '--verify-install' "${INSTALL_SH}"
 }
-assert_test "SHA-256 integrity verification is enforced" test_sha_verification
+assert_test "SHA-256 integrity verification is delegated to downloaded acs binary" test_sha_verification
 
 # 6. Service & Next Steps branding checks
 test_service_command() {
@@ -170,10 +171,9 @@ assert_test "Standardizes branding to ACS instead of obsolete acs-cli" test_acs_
 
 # 8. Stack Config Resilience
 test_stack_config_resilience() {
-  grep -q '\[ -w "\$CFG_FILE" \] || chmod +w "\$CFG_FILE"' "${INSTALL_SH}" && \
-  grep -q 'mkdir -p "\$CFG_DIR" 2>/dev/null || true' "${INSTALL_SH}"
+  grep -q '"\${INSTALL_DIR}/acs" service install' "${INSTALL_SH}"
 }
-assert_test "Stack config file operations include non-fatal guards and write permission handling" test_stack_config_resilience
+assert_test "Installer delegates post-install setup cleanly to acs binary" test_stack_config_resilience
 
 echo ""
 echo "----------------------------------------------------"
