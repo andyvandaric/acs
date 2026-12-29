@@ -297,9 +297,49 @@ function Warn($msg) { Write-Host "$script:markWarn$msg" -ForegroundColor Yellow 
 function Err($msg) { Write-Host "$script:markErr$msg" -ForegroundColor Red; throw $msg }
 
 Write-Host ""
-Write-Host "$markBolt ACS - Agnostic Config Suites" -ForegroundColor Cyan
-Write-Host ("-" * 36)
+Write-Host "    ___   ______________" -ForegroundColor Cyan
+Write-Host "   /   | / ____/ ____/" -ForegroundColor Cyan
+Write-Host "  / /| |/ /    \__ \  " -ForegroundColor Blue
+Write-Host " / ___ / /___ ___/ /  " -ForegroundColor Blue
+Write-Host "/_/  |_\____//____/   " -ForegroundColor Magenta
 Write-Host ""
+Write-Host "  Agnostic Config Suites  •  Sovereign Multi-Agent Stack" -ForegroundColor White
+Write-Host ("  " + ("-" * 54)) -ForegroundColor DarkGray
+$script:AcsTips = @(
+    "Tip: Use 'acs doctor --check' anytime to audit stack health.",
+    "Tip: Open http://localhost:20130 for the local ACS Dashboard.",
+    "Tip: Run 'acs update' for ticketed, SHA-256 verified upgrades.",
+    "Tip: Pass NO_COLOR=1 to disable ANSI styling in CI logs."
+)
+$script:AcsTip = $script:AcsTips | Get-Random
+Write-Host "  $script:AcsTip" -ForegroundColor DarkCyan
+Write-Host ""
+
+function Write-DownloadBar {
+    param([long]$Read, [long]$Total, [double]$ElapsedSec)
+    $mb = [math]::Round($Read / 1MB, 1)
+    $speed = if ($ElapsedSec -gt 0.2) { [math]::Round(($Read / 1MB) / $ElapsedSec, 1) } else { 0.0 }
+    if ($env:NO_COLOR -or [Console]::IsOutputRedirected) {
+        return
+    }
+    $barW = 25
+    if ($Total -gt 0) {
+        $pct = [math]::Min(100, [math]::Floor(($Read * 100.0) / $Total))
+        $totalMb = [math]::Round($Total / 1MB, 1)
+        $filled = [math]::Min($barW, [math]::Floor(($pct * $barW) / 100.0))
+        $bar = ("#" * $filled) + ("-" * ($barW - $filled))
+        $eta = if ($speed -gt 0.1) { [math]::Max(0, [math]::Ceiling((($Total - $Read) / 1MB) / $speed)) } else { 0 }
+        $line = "`r  [$bar] {0,3}%  {1,5:N1} / {2:N1} MB  |  {3:N1} MB/s  |  ETA {4}s   " -f $pct, $mb, $totalMb, $speed, $eta
+    } else {
+        $pos = ([int][math]::Floor($ElapsedSec * 6)) % $barW
+        $chars = ("-" * $barW).ToCharArray()
+        $chars[$pos] = '#'
+        if ($pos + 1 -lt $barW) { $chars[$pos + 1] = '#' }
+        $bar = -join $chars
+        $line = "`r  [$bar]       {0,5:N1} MB  |  {1:N1} MB/s   " -f $mb, $speed
+    }
+    Write-Host -NoNewline $line -ForegroundColor Cyan
+}
 
 # --- Download Code & License Key Validation (Zero-Leak Gate) -----------------
 if (-not $DownloadCode -and -not $LicenseKey) {
@@ -423,7 +463,8 @@ function Invoke-StreamDownloadToFile {
                                 $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
                                 Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
                             }
-                            if ($mb -ge ($lastLogMb + 10)) {
+                            Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
+                            if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
                                 $lastLogMb = $mb
                                 if ($totalMb -gt 0) {
                                     Info "  Progress: $mb MB / $totalMb MB"
@@ -432,6 +473,7 @@ function Invoke-StreamDownloadToFile {
                                 }
                             }
                         }
+                        if (-not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
                         Write-Progress -Activity "Downloading ACS Binary" -Completed
                         return
                     } finally {
@@ -477,7 +519,8 @@ function Invoke-StreamDownloadToFile {
                 $speedMb = [math]::Round(($read / 1MB) / $elapsed, 2)
                 Write-Progress -Activity "Downloading ACS Binary" -Status "$mb MB / $totalMb MB ($speedMb MB/s)" -PercentComplete ([math]::Min(100, ($read * 100 / $total)))
             }
-            if ($mb -ge ($lastLogMb + 10)) {
+            Write-DownloadBar -Read $read -Total $total -ElapsedSec $sw.Elapsed.TotalSeconds
+            if ($mb -ge ($lastLogMb + 10) -and ($env:NO_COLOR -or [Console]::IsOutputRedirected)) {
                 $lastLogMb = $mb
                 if ($totalMb -gt 0) {
                     Info "  Progress: $mb MB / $totalMb MB"
@@ -486,6 +529,7 @@ function Invoke-StreamDownloadToFile {
                 }
             }
         }
+        if (-not ($env:NO_COLOR -or [Console]::IsOutputRedirected)) { Write-Host "" }
         Write-Progress -Activity "Downloading ACS Binary" -Completed
     } catch {
         if ($fs) { $fs.Dispose(); $fs = $null }
@@ -831,11 +875,21 @@ if ($setupExitCode -eq 0) {
     Write-Host ""
 } else {
     Write-Host ""
-    Warn "ACS binary installed, but stack setup was not completed."
-    Info "To complete setup and activate your license, run:"
-    Write-Host "    acs setup" -ForegroundColor Yellow
-    Write-Host "  or: acs setup --license-key <YOUR_KEY>" -ForegroundColor Yellow
-    Write-Host "  or: acs activate <YOUR_LICENSE_KEY>" -ForegroundColor Yellow
+    Warn "ACS binary installed, but some setup steps reported issues."
+    $licAlreadyValid = $false
+    try {
+        $licOut = & $binPath license status 2>&1 | Out-String
+        if ($licOut -match 'VALID' -and $licOut -notmatch 'INVALID') { $licAlreadyValid = $true }
+    } catch {}
+    if ($licAlreadyValid) {
+        Ok "License is already active — no re-activation required."
+        Info "Run 'acs doctor --check' to inspect remaining items, or re-run 'acs setup'."
+    } else {
+        Info "To complete setup and activate your license, run:"
+        Write-Host "    acs setup" -ForegroundColor Yellow
+        Write-Host "  or: acs setup --license-key <YOUR_KEY>" -ForegroundColor Yellow
+        Write-Host "  or: acs activate <YOUR_LICENSE_KEY>" -ForegroundColor Yellow
+    }
     if (-not $hasNodeOrBun) {
         Write-Host ""
         Info "Optional prerequisites for full AI stack (install anytime):"
