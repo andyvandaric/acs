@@ -392,27 +392,92 @@ function Show-AcsHudSummary {
 }
 
 function Invoke-AcsCacheCleanup {
-    param([string]$AcsHome = (Join-Path $env:USERPROFILE ".acs"))
+    param(
+        [string]$AcsHome = "",
+        [string]$UserHome = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($UserHome)) {
+        if ($env:USERPROFILE) {
+            $UserHome = $env:USERPROFILE
+        } elseif ($env:HOME) {
+            $UserHome = $env:HOME
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($AcsHome) -and -not [string]::IsNullOrWhiteSpace($UserHome)) {
+        $AcsHome = Join-Path $UserHome ".acs"
+    }
     $removed = @()
-    $licPath = Join-Path $AcsHome "license.json"
-    if (Test-Path $licPath) {
-        try {
-            $raw = Get-Content $licPath -Raw -ErrorAction Stop | ConvertFrom-Json
-            if ($raw.valid -eq $false -or $raw.license_type -eq "unknown" -or $raw.licenseType -eq "unknown") {
+    if (-not [string]::IsNullOrWhiteSpace($AcsHome)) {
+        $licPath = Join-Path $AcsHome "license.json"
+        if (Test-Path $licPath) {
+            try {
+                $raw = Get-Content $licPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                if ($raw.valid -eq $false -or $raw.license_type -eq "unknown" -or $raw.licenseType -eq "unknown") {
+                    Remove-Item $licPath -Force -ErrorAction SilentlyContinue
+                    $removed += "stale invalid license.json"
+                }
+            } catch {
                 Remove-Item $licPath -Force -ErrorAction SilentlyContinue
-                $removed += "stale invalid license.json"
+                $removed += "corrupt license.json"
+            }
+        }
+        $binDir = Join-Path $AcsHome "bin"
+        if (Test-Path $binDir) {
+            Get-ChildItem $binDir -Filter "*.part" -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+                $removed += $_.Name
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($UserHome)) {
+        $bomTargets = @(
+            ([System.IO.Path]::Combine($UserHome, ".config", "opencode", "opencode.json")),
+            ([System.IO.Path]::Combine($UserHome, ".config", "opencode", "opencode.jsonc")),
+            ([System.IO.Path]::Combine($UserHome, ".acs", "config.json")),
+            ([System.IO.Path]::Combine($UserHome, ".claude", "settings.json"))
+        )
+        foreach ($cfgPath in $bomTargets) {
+            try {
+                if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
+                    $bytes = [System.IO.File]::ReadAllBytes($cfgPath)
+                    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                        $cleanLen = $bytes.Length - 3
+                        $cleanBytes = New-Object byte[] $cleanLen
+                        if ($cleanLen -gt 0) {
+                            [System.Array]::Copy($bytes, 3, $cleanBytes, 0, $cleanLen)
+                        }
+                        [System.IO.File]::WriteAllBytes($cfgPath, $cleanBytes)
+                        $removed += "Stripped UTF-8 BOM from $([System.IO.Path]::GetFileName($cfgPath))"
+                    }
+                }
+            } catch {
+                # Non-fatal: never abort installer on config cleanup error
+            }
+        }
+
+        $hermesParent = Join-Path $UserHome ".hermes"
+        $hermesAgent = Join-Path $hermesParent "hermes-agent"
+        try {
+            if ((Test-Path -LiteralPath $hermesParent -PathType Container) -and (Test-Path -LiteralPath $hermesAgent -PathType Container)) {
+                $parentItem = Get-Item -LiteralPath $hermesParent -Force -ErrorAction Stop
+                $agentItem = Get-Item -LiteralPath $hermesAgent -Force -ErrorAction Stop
+                $isLink = [bool](($parentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or ($agentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint))
+                if (-not $isLink) {
+                    $hasPyproject = Test-Path -LiteralPath (Join-Path $hermesAgent "pyproject.toml") -PathType Leaf
+                    $hasSetupPy = Test-Path -LiteralPath (Join-Path $hermesAgent "setup.py") -PathType Leaf
+                    if (-not $hasPyproject -and -not $hasSetupPy) {
+                        Remove-Item -LiteralPath $hermesAgent -Recurse -Force -ErrorAction SilentlyContinue
+                        if (-not (Test-Path -LiteralPath $hermesAgent)) {
+                            $removed += "Removed incomplete hermes-agent directory"
+                        }
+                    }
+                }
             }
         } catch {
-            Remove-Item $licPath -Force -ErrorAction SilentlyContinue
-            $removed += "corrupt license.json"
+            # Non-fatal: never abort installer on hermes-agent cleanup error
         }
     }
-    $binDir = Join-Path $AcsHome "bin"
-    if (Test-Path $binDir) {
-        Get-ChildItem $binDir -Filter "*.part" -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
-            $removed += $_.Name
-        }
-    }
+
     return $removed
 }
