@@ -69,14 +69,15 @@ Assert-Test "Primary CDN base is configured to dl.uikode.com" {
     $content -match '\$PRIMARY_CDN_BASE\s*=\s*"https://dl\.uikode\.com/acs"'
 }
 
-Assert-Test "Fallback CDN base is configured to GitHub Releases" {
-    $content -match '\$FALLBACK_CDN_BASE\s*=\s*"https://github\.com/andyvandaric/acs/releases/latest/download"'
+Assert-Test "Fallback CDN base is configured to Sovereign CDN root (no GitHub binary fallback)" {
+    $content -match '\$FALLBACK_CDN_BASE\s*=\s*"https://dl\.uikode\.com"' -and
+    $content -notmatch 'github\.com/andyvandaric/acs/releases'
 }
 
-Assert-Test "Dual-track manifest fetch logic is present" {
+Assert-Test "Dual-track Sovereign CDN manifest fetch logic is present" {
     $content -match '\$MANIFEST_URL\s*=\s*"\$PRIMARY_CDN_BASE/manifest\.json"' -and
     $content -match '\$FALLBACK_MANIFEST_URL\s*=\s*"\$FALLBACK_CDN_BASE/manifest\.json"' -and
-    $content -match 'Invoke-RestMethod.*\$FALLBACK_MANIFEST_URL'
+    $content -match 'Invoke-WebRequest.*\$MANIFEST_URL'
 }
 
 Assert-Test "Authorized ticket stream binary download logic is present" {
@@ -106,10 +107,9 @@ Assert-Test "Streaming download avoids in-memory buffering before SHA-256" {
 }
 
 # 4. Security & Integrity verification
-Assert-Test "SHA-256 integrity verification is enforced via streaming Test-Sha256File" {
-    $content -match 'function Test-Sha256File' -and
-    $content -match '\[System\.IO\.File\]::OpenRead' -and
-    $content -match 'SHA-256 mismatch'
+Assert-Test "SHA-256 integrity verification is delegated to downloaded acs binary (--parse-install-manifest / --verify-install)" {
+    $content -match '--parse-install-manifest' -and
+    $content -match '--verify-install'
 }
 
 Assert-Test "Minimum file size guard is enforced" {
@@ -140,16 +140,9 @@ Assert-Test "Standardizes branding to ACS instead of obsolete acs-cli" {
     $content -match 'ACS `u{2014} Agnostic Config Suites' -or $content -match 'ACS — Agnostic Config Suites' -or $content -match 'ACS - Agnostic Config Suites'
 }
 
-# 7. Stack Config Write Resilience checks
-Assert-Test "Safe stack-config write helper Set-SafeConfigFile is defined with read-only clearance" {
-    $content -match 'function Set-SafeConfigFile' -and
-    $content -match '\.IsReadOnly\s*=\s*\$false'
-}
-
-Assert-Test "Stack config write incorporates retry loop, temp file replacement, and non-fatal try-catch" {
-    $content -match 'for\s*\(\s*\$attempt\s*=\s*1;\s*\$attempt\s*-le\s*3;\s*\$attempt\+\+\)' -and
-    $content -match 'Copy-Item\s+-LiteralPath\s+\$tmpFile\s+-Destination\s+\$Path\s+-Force' -and
-    $content -match 'try\s*\{[\s\S]*Set-SafeConfigFile[\s\S]*\}\s*catch\s*\{[\s\S]*Warn "Could not configure'
+# 7. Stack Config Write Resilience checks (handled by acs binary)
+Assert-Test "Installer delegates post-install setup cleanly without legacy Set-SafeConfigFile" {
+    $content -match '\$targetExe\s+service\s+install'
 }
 
 Write-Host ""
