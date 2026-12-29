@@ -312,7 +312,6 @@ $script:AcsTips = @(
     "Tip: Pass NO_COLOR=1 to disable ANSI styling in CI logs."
 )
 $script:AcsTip = $script:AcsTips | Get-Random
-Write-Host "  $script:AcsTip" -ForegroundColor DarkCyan
 Write-Host ""
 
 function Write-DownloadBar {
@@ -872,6 +871,12 @@ if ($setupExitCode -eq 0) {
     Write-Host "  ACS Installed & Configured Successfully!" -ForegroundColor Green
     Write-Host "  Dashboard: http://localhost:20130" -ForegroundColor Cyan
     Write-Host ("-" * 42)
+    Write-Host ""
+    $tipLine = "  $script:AcsTip"
+    $padLen = [math]::Max(58, $tipLine.Length + 2)
+    Write-Host ("  +" + ("-" * $padLen) + "+") -ForegroundColor DarkCyan
+    Write-Host ("  |" + $tipLine.PadRight($padLen) + "|") -ForegroundColor Cyan
+    Write-Host ("  +" + ("-" * $padLen) + "+") -ForegroundColor DarkCyan
     Write-Host ""
 } else {
     Write-Host ""
