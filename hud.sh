@@ -367,11 +367,18 @@ acs_cleanup_stale_cache() {
   if [[ -z "$acs_home" && -n "$user_home" ]]; then
     acs_home="$user_home/.acs"
   fi
-  local lic="$acs_home/license.json"
-  if [[ -n "$acs_home" && -f "$lic" ]] && grep -qE '"valid"[[:space:]]*:[[:space:]]*false|"license_?type"[[:space:]]*:[[:space:]]*"unknown"' "$lic" 2>/dev/null; then
-    rm -f "$lic" || true
-    acs_hud_log "Removed stale invalid license.json"
-  fi
+  local lic
+  for lic in "$acs_home/license.json" "$acs_home/license/license.json"; do
+    if [[ -n "$acs_home" && -f "$lic" ]]; then
+      if [[ ! -s "$lic" ]]; then
+        rm -f "$lic" || true
+        acs_hud_log "Removed empty stale $(basename "$lic")"
+      elif grep -qE '"valid"[[:space:]]*:[[:space:]]*false|"license_?type"[[:space:]]*:[[:space:]]*"unknown"' "$lic" 2>/dev/null; then
+        rm -f "$lic" || true
+        acs_hud_log "Removed stale invalid $(basename "$lic")"
+      fi
+    fi
+  done
   if [[ -n "$acs_home" && -d "$acs_home/bin" ]]; then
     find "$acs_home/bin" -maxdepth 1 -name '*.part' -delete 2>/dev/null || true
   fi
@@ -388,7 +395,8 @@ acs_cleanup_stale_cache() {
         bom_hex="$(od -An -tx1 -N3 "$cfg" 2>/dev/null | tr -d ' \t\r\n' || true)"
         if [[ "$bom_hex" == "efbbbf" ]]; then
           tmp_file="${cfg}.tmp.$$"
-          if tail -c +4 "$cfg" > "$tmp_file" 2>/dev/null && mv -f "$tmp_file" "$cfg" 2>/dev/null; then
+          if tail -c +4 "$cfg" > "$tmp_file" 2>/dev/null && cat "$tmp_file" > "$cfg" 2>/dev/null; then
+            rm -f "$tmp_file" 2>/dev/null || true
             bname="$(basename "$cfg")"
             acs_hud_log "Stripped UTF-8 BOM from $bname"
           else

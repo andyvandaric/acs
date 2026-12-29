@@ -408,17 +408,28 @@ function Invoke-AcsCacheCleanup {
     }
     $removed = @()
     if (-not [string]::IsNullOrWhiteSpace($AcsHome)) {
-        $licPath = Join-Path $AcsHome "license.json"
-        if (Test-Path $licPath) {
-            try {
-                $raw = Get-Content $licPath -Raw -ErrorAction Stop | ConvertFrom-Json
-                if ($raw.valid -eq $false -or $raw.license_type -eq "unknown" -or $raw.licenseType -eq "unknown") {
+        $licCandidates = @(
+            (Join-Path $AcsHome "license.json"),
+            (Join-Path $AcsHome "license\license.json")
+        )
+        foreach ($licPath in $licCandidates) {
+            if (Test-Path $licPath) {
+                try {
+                    $rawText = Get-Content $licPath -Raw -ErrorAction Stop
+                    if ([string]::IsNullOrWhiteSpace($rawText)) {
+                        Remove-Item $licPath -Force -ErrorAction SilentlyContinue
+                        $removed += "empty $([System.IO.Path]::GetFileName($licPath))"
+                        continue
+                    }
+                    $raw = $rawText | ConvertFrom-Json -ErrorAction Stop
+                    if ($raw.valid -eq $false -or $raw.license_type -eq "unknown" -or $raw.licenseType -eq "unknown") {
+                        Remove-Item $licPath -Force -ErrorAction SilentlyContinue
+                        $removed += "stale invalid $([System.IO.Path]::GetFileName($licPath))"
+                    }
+                } catch {
                     Remove-Item $licPath -Force -ErrorAction SilentlyContinue
-                    $removed += "stale invalid license.json"
+                    $removed += "corrupt $([System.IO.Path]::GetFileName($licPath))"
                 }
-            } catch {
-                Remove-Item $licPath -Force -ErrorAction SilentlyContinue
-                $removed += "corrupt license.json"
             }
         }
         $binDir = Join-Path $AcsHome "bin"

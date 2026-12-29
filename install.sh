@@ -596,13 +596,17 @@ info "Downloading ${FILE_NAME} via authorized secure stream..."
 download_stream_with_resume() {
   local url="$1"
   local out_file="$2"
+  local expected_size="${3:-0}"
   local max_attempts=6
   local attempt=1
   local curl_extra=()
+  if [[ -n "${DEVICE_ID:-}" ]]; then
+    curl_extra+=(-H "X-Device-Id: ${DEVICE_ID}")
+  fi
   if (( ACS_HUD_ACTIVE == 1 && ${ACS_HUD_USE_ANSI:-0} == 1 )); then
     acs_hud_log "Streaming ${FILE_NAME}..." render
   else
-    curl_extra=(--progress-bar)
+    curl_extra+=(--progress-bar)
   fi
   while (( attempt <= max_attempts )); do
     if (( attempt > 1 )); then
@@ -611,10 +615,24 @@ download_stream_with_resume() {
       warn "Stream interrupted; resuming download (attempt ${attempt}/${max_attempts} in ${delay}s)..."
       sleep "$delay"
     fi
-    if curl -fsSL "${curl_extra[@]}" -C - --retry 3 --retry-connrefused \
+    local rc=0
+    if curl -fsSL ${curl_extra[@]+"${curl_extra[@]}"} -C - --retry 3 --retry-connrefused \
       --connect-timeout 20 --speed-limit 1024 --speed-time 60 --max-time 0 \
       "${url}" -o "${out_file}"; then
       return 0
+    else
+      rc=$?
+    fi
+    if (( rc == 33 )); then
+      local actual_size=0
+      if [[ -f "$out_file" ]]; then
+        actual_size="$(wc -c < "$out_file" 2>/dev/null | tr -d ' ' || echo 0)"
+      fi
+      if (( expected_size > 0 && actual_size == expected_size )); then
+        return 0
+      fi
+      warn "Range resume mismatch (HTTP 416 / curl exit 33); restarting download from byte 0..."
+      rm -f "$out_file"
     fi
     attempt=$(( attempt + 1 ))
   done

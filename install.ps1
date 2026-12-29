@@ -198,7 +198,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         $pwshPath = $pwshCmd.Source
     } elseif (Test-Path -LiteralPath (Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe")) {
         $pwshPath = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
-    } elseif (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} "PowerShell\7\pwsh.exe")) {
+    } elseif (${env:ProgramFiles(x86)} -and (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} "PowerShell\7\pwsh.exe"))) {
         $pwshPath = Join-Path ${env:ProgramFiles(x86)} "PowerShell\7\pwsh.exe"
     }
 
@@ -655,8 +655,12 @@ function Invoke-StreamDownloadToFile {
                         $hdrCts.Dispose()
                     }
                     try {
-                        if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable -and $ExpectedSize -gt 0 -and $existingBytes -ge $ExpectedSize) {
-                            return
+                        if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
+                            if ($ExpectedSize -gt 0 -and $existingBytes -eq $ExpectedSize) {
+                                return
+                            }
+                            Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+                            throw "HTTP 416 range mismatch (local=$existingBytes, expected=$ExpectedSize); restarting download from byte 0"
                         }
                         [void]$resp.EnsureSuccessStatusCode()
                         $isPartial = ($resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent)
@@ -675,6 +679,14 @@ function Invoke-StreamDownloadToFile {
                         $totalMb = if ($total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
                         $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
                         if ($isPartial -and $existingBytes -gt 0) {
+                            $rangeStartOk = $false
+                            if ($resp.Content.Headers.ContentRange -and $null -ne $resp.Content.Headers.ContentRange.From) {
+                                $rangeStartOk = ([long]$resp.Content.Headers.ContentRange.From -eq $existingBytes)
+                            }
+                            if (-not $rangeStartOk) {
+                                Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+                                throw "HTTP 206 Content-Range start mismatch (expected=$existingBytes); restarting download from byte 0"
+                            }
                             $fs = [System.IO.File]::Open($OutPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
                             $read = [long]$existingBytes
                         } else {
@@ -782,6 +794,14 @@ function Invoke-StreamDownloadToFile {
             $totalMb = if ($total -gt 0) { [math]::Round($total / 1MB, 1) } else { 0 }
             $stream = $resp.GetResponseStream()
             if ($isPartial -and $existingBytes -gt 0) {
+                $rangeStartOk = $false
+                if ($contentRangeHeader -and ($contentRangeHeader -match '^bytes\s+(\d+)-')) {
+                    $rangeStartOk = ([long]$Matches[1] -eq $existingBytes)
+                }
+                if (-not $rangeStartOk) {
+                    Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+                    throw "HTTP 206 Content-Range start mismatch (expected=$existingBytes); restarting download from byte 0"
+                }
                 $fs = [System.IO.File]::Open($OutPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
                 $read = [long]$existingBytes
             } else {
@@ -828,8 +848,11 @@ function Invoke-StreamDownloadToFile {
             return
         } catch [System.Net.WebException] {
             $weResp = $_.Exception.Response
-            if ($weResp -and $weResp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable -and $ExpectedSize -gt 0 -and $existingBytes -ge $ExpectedSize) {
-                return
+            if ($weResp -and $weResp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
+                if ($ExpectedSize -gt 0 -and $existingBytes -eq $ExpectedSize) {
+                    return
+                }
+                Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
             }
             $lastErr = $_
             # Keep .part file across retries so resume can pick up from last written byte.
