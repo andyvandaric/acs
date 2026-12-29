@@ -123,6 +123,33 @@ case "$(uname -s)" in
     ;;
 esac
 
+# Desktop integration removal (Linux): the menu entry + hicolor icons
+# install.sh placed. NOT purge-only - a default uninstall removes them.
+# Guarded and DRY_RUN-aware like the service-registration removal above.
+remove_desktop_integration() {
+  [[ "$(uname -s)" == "Linux" ]] || return 0
+  local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  local icon_root="${data_home}/icons/hicolor"
+  local size had_entry=0
+  if [[ -f "${data_home}/applications/acs.desktop" ]]; then
+    had_entry=1
+  fi
+  if [[ "$DRY_RUN" != "true" ]]; then
+    for size in 16 24 32 48 64 128 256 512; do
+      rm -f "${icon_root}/${size}x${size}/apps/acs.png" 2>/dev/null || true
+    done
+    rm -f "${data_home}/applications/acs.desktop" 2>/dev/null || true
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -f -t "$icon_root" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ "$had_entry" == "1" ]]; then
+    ok "Removed desktop integration (menu entry + icons)"
+  fi
+  return 0
+}
+remove_desktop_integration || true
+
 # ─── Remove automation (always) ────────────────────────────────────────────
 info "Removing automation..."
 REMOVED=0
